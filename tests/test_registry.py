@@ -134,7 +134,8 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("BUILD_FROM", dockerfile)
         self.assertFalse((root / "access_manager" / "build.yaml").exists())
         self.assertIn('id="app-version"', html)
-        self.assertIn('const PANEL_BUILD_VERSION = "0.15.3"', html)
+        manifest_version = APP.YAML(typ="safe").load(app_config)["version"]
+        self.assertEqual(re.findall(r'^\s*const PANEL_BUILD_VERSION = "([^"]+)";\s*$', html, re.MULTILINE), [manifest_version])
         self.assertIn('cache:"no-store"', html)
         self.assertTrue(APP.APP_VERSION)
 
@@ -521,6 +522,9 @@ class RegistryTests(unittest.TestCase):
 
     def test_local_ingress_discovers_supported_addons_without_public_url(self):
         class FakeHomeAssistant:
+            async def ingress_user_is_admin(self, user_id):
+                return True
+
             def __init__(self, addons, details=None):
                 self.addons = addons
                 self.details = details or {}
@@ -551,20 +555,21 @@ class RegistryTests(unittest.TestCase):
             "ingress_entry": "/api/hassio_ingress/local_ingress_token",
         })
         transport = APP.HomeAssistantIngressTransport(home_assistant)
+        transport.ingress_context = ("admin-user", "a0d7b954_esphome", "synthetic_session")
+        transport.addon_info = home_assistant.details
         addon = asyncio.run(transport._discover())
         self.assertEqual(addon["slug"], "a0d7b954_esphome")
         self.assertEqual(
             home_assistant.calls,
-            [
-                ("GET", "/addons", None),
-                ("GET", "/addons/a0d7b954_esphome/info", None),
-            ],
+            [],
         )
 
         stopped = APP.HomeAssistantIngressTransport(FakeHomeAssistant([{
             "slug": "esphome_beta", "name": "ESPHome Device Builder Beta",
             "state": "stopped", "ingress": True,
         }]))
+        stopped.ingress_context = ("admin-user", "esphome_beta", "synthetic_session")
+        stopped.addon_info = {"name":"ESPHome Device Builder Beta", "state":"stopped", "ingress":True}
         with self.assertRaisesRegex(APP.DeviceBuilderError, "stopped"):
             asyncio.run(stopped._discover())
         self.assertEqual(stopped.status["status"], "stopped")
@@ -636,13 +641,14 @@ class RegistryTests(unittest.TestCase):
             "devices/validate", {"configuration": "front-reader.yaml"},
             on_event=lambda name, data: events.append((name, data)),
         ))
-        install = asyncio.run(client.command(
-            "firmware/install", {"configuration": "front-reader.yaml"}
-        ))
-        follow = asyncio.run(client.command(
-            "firmware/follow_job", {"job_id": install["job_id"]},
-            on_event=lambda name, data: events.append((name, data)),
-        ))
+        async def install_and_follow():
+            install = await client.command("firmware/install", {"configuration": "front-reader.yaml"})
+            follow = await client.command(
+                "firmware/follow_job", {"job_id": install["job_id"]},
+                on_event=lambda name, data: events.append((name, data)),
+            )
+            return install, follow
+        install, follow = asyncio.run(install_and_follow())
 
         self.assertTrue(validate["success"])
         self.assertTrue(follow["install_completed"])
@@ -678,7 +684,7 @@ class RegistryTests(unittest.TestCase):
             ("output", "ESPHome Dashboard process output\\n"),
             ("output", "ESPHome Dashboard process output\\n"),
         ])
-        self.assertEqual(install["job_id"], "dashboard:run:front-reader.yaml")
+        self.assertRegex(install["job_id"], r"^dashboard:run:[A-Za-z0-9_-]{16}:front-reader\.yaml$")
 
     def test_local_ingress_prefers_device_builder_websocket_api(self):
         transport = APP.HomeAssistantIngressTransport(object())
@@ -945,6 +951,78 @@ class RegistryTests(unittest.TestCase):
             )
             registry.connection.close()
 
+    def test_esphome_preview_does_not_save_linked_profile_without_explicit_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            APP.DATA_DIR = Path(directory)
+            registry = APP.Registry(Path(directory) / "esphome-preview.db")
+            registry.create_reader("front_reader", "Front reader", "fingerprint", None, {})
+            admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+            admin.registry = registry
+            payload = {
+                "reader_id": "front_reader", "profile": "display",
+                "device_name": "display1", "friendly_name": "Display1",
+                "configuration": "display1.yaml", "display_language": "Español",
+                "wifi_ssid_secret": "wifi_ssid2",
+            }
+
+            class Request:
+                headers = {"X-Fingerprint-Admin": "1"}
+
+                async def json(self):
+                    return payload
+
+            original = registry.reader("front_reader")
+            changes = registry.connection.total_changes
+            for flag in (None, False):
+                if flag is not None:
+                    payload["save_profile"] = flag
+                result = asyncio.run(admin.generate_esphome_config(Request()))
+                response = json.loads(result.text)
+                self.assertIsNone(response["firmware_profile"])
+                self.assertIn("!secret wifi_ssid2", response["yaml"])
+                self.assertEqual(registry.reader("front_reader"), original)
+                self.assertEqual(registry.connection.total_changes, changes)
+
+            payload["save_profile"] = True
+            result = asyncio.run(admin.generate_esphome_config(Request()))
+            self.assertEqual(json.loads(result.text)["firmware_profile"]["reader_id"], "front_reader")
+            self.assertEqual(registry.esphome_secret_keys()["wifi_ssid_secret"], "wifi_ssid")
+            registry.connection.close()
+            reopened = APP.Registry(Path(directory) / "esphome-preview.db")
+            stored = reopened.reader("front_reader")["config"]["firmware_profile"]
+            self.assertEqual(stored["configuration"], "display1.yaml")
+            self.assertEqual(stored["secret_keys"]["wifi_ssid_secret"], "wifi_ssid2")
+            self.assertEqual(stored["display_language"], "Español")
+            reopened.connection.close()
+
+    def test_esphome_profile_save_rejects_implicit_flags_and_invalid_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            APP.DATA_DIR = Path(directory)
+            registry = APP.Registry(Path(directory) / "esphome-invalid-profile.db")
+            registry.create_reader("keypad", "Keypad", "keypad", None, {})
+            admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+            admin.registry = registry
+            payload = {"profile": "display", "device_name": "display1"}
+
+            class Request:
+                headers = {"X-Fingerprint-Admin": "1"}
+
+                async def json(self):
+                    return payload
+
+            changes = registry.connection.total_changes
+            for flag in ("true", "false", 1, 0, None, {}, []):
+                payload["save_profile"] = flag
+                with self.assertRaises(APP.web.HTTPBadRequest):
+                    asyncio.run(admin.generate_esphome_config(Request()))
+            payload["save_profile"] = True
+            for reader_id in ("", "missing", "keypad"):
+                payload["reader_id"] = reader_id
+                with self.assertRaises(APP.web.HTTPBadRequest):
+                    asyncio.run(admin.generate_esphome_config(Request()))
+            self.assertEqual(registry.connection.total_changes, changes)
+            registry.connection.close()
+
     def test_esphome_configuration_filename_is_fixed_by_device_name(self):
         self.assertEqual(
             APP.esphome_configuration_for_device("front-reader"),
@@ -1013,8 +1091,16 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
                 "entity_id": "lock.front_door",
                 "state": "locked",
                 "attributes": {"supported_features": APP.LOCK_OPEN_FEATURE},
-            }
+            },
+            "person.example_person": {
+                "state": "home", "attributes": {"id": "example_person"},
+            },
+            "person.replacement_person": {
+                "state": "home", "attributes": {"id": "replacement_person"},
+            },
         }
+        self.ha.people_api_ready = True
+        self.registry.link_ha_person(self.person_id, "person.example_person")
         self.service_calls = []
         self.events = []
 
@@ -1089,6 +1175,11 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(self.events[-1][1]["action_executed"])
         self.assertEqual(self.events[-1][1]["door_id"], "front_door")
+        await self._report_states(admin, "locked", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual(len(openings), 1)
+        self.assertEqual(openings[0]["source"], "access_manager")
+        self.assertEqual(openings[0]["credential_type"], "mobile_nfc")
 
     async def test_mobile_nfc_permission_endpoint_uses_tag_and_allows_revoke(self):
         self.registry.link_ha_person(self.person_id, "person.example_person")
@@ -1127,11 +1218,7 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
             self.registry.mobile_nfc_allowed(self.person_id, "front_door")
         )
 
-        self.registry.connection.execute(
-            "UPDATE people SET ha_person_entity_id = NULL WHERE id = ?",
-            (self.person_id,),
-        )
-        self.registry.connection.commit()
+        self.registry.unlink_ha_person(self.person_id)
         revoked = await admin.set_mobile_nfc_permission(Request({
             "person_id": self.person_id,
             "door_id": "front_door",
@@ -1237,7 +1324,7 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_supervisor_api_uses_current_websocket_endpoint_schema(self):
+    async def test_supervisor_metadata_cannot_use_the_app_websocket_proxy(self):
         commands = []
 
         async def websocket_command(command):
@@ -1245,16 +1332,10 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
             return {"addons": []}
 
         self.ha.websocket_command = websocket_command
-        result = await self.ha.supervisor_api("get", "/addons")
-        self.assertEqual(result, {"addons": []})
-        self.assertEqual(
-            commands,
-            [{
-                "type": "supervisor/api",
-                "method": "GET",
-                "endpoint": "/addons",
-            }],
-        )
+        with self.assertRaises(APP.DeviceBuilderError) as error:
+            await self.ha.supervisor_api("get", "/addons/esphome/info")
+        self.assertEqual(error.exception.code,"session_required")
+        self.assertEqual(commands,[])
 
     async def test_home_assistant_tag_refresh_is_bounded(self):
         refreshes = []
@@ -1431,6 +1512,11 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["credential_label"], "Cleaner")
         self.assertIsNone(payload["person_id"])
         self.assertTrue(payload["action_executed"])
+        await self._report_states(admin, "locked", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual(len(openings), 1)
+        self.assertEqual(openings[0]["source"], "access_manager")
+        self.assertEqual(openings[0]["credential_type"], "shared_keypad")
 
     async def test_keypad_capture_accepts_unmapped_action(self):
         self.registry.create_reader(
@@ -1914,6 +2000,140 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["previous_state"], "locked")
         self.assertEqual(events[0]["new_state"], "open")
 
+    async def _report_states(self, admin, *states, entity="lock.front_door"):
+        for previous, current in zip(states, states[1:]):
+            state = {**self.ha.states.get(entity, {}), "state": current}
+            self.ha.update_cached_state(entity, state)
+            await admin.handle_state_change(entity, state, {"state": previous})
+
+    async def test_nuki_fingerprint_then_keypad_unlatch_from_unlocked(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha, admin.capture_sessions = self.registry, self.ha, {}
+        contact = "binary_sensor.front_door_contact"
+        self.registry.set_door_sensor("front_door", contact)
+        self.ha.states["lock.front_door"]["state"] = "unlocked"
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        self.registry.create_reader(
+            "front_keypad", "Front keypad", "keypad", "front_door",
+            {"action_map": {"disarm": "open"}},
+        )
+        self.registry.add_keypad_credential(self.person_id, "front_keypad", "74081253")
+
+        # Both legitimate opens can happen inside the same correlation window.
+        await self.ha.process_access_event("matched|1|7|90|default", "front_reader")
+        await self._report_states(admin, "off", "on", entity=contact)
+        await self._report_states(admin, "unlocked", "open", "unlocking", "unlocked")
+        await self._report_states(admin, "on", "off", entity=contact)
+        await admin.process_keypad_event(
+            self.registry.reader("front_keypad"), "23", "74081253", "disarm"
+        )
+        await self._report_states(admin, "unlocked", "open", "unlocking", "unlocked")
+
+        self.assertEqual(self.service_calls, [
+            ("lock", "open", {"entity_id": "lock.front_door"}),
+        ] * 2)
+        events = list(reversed(self.registry.events()))
+        self.assertNotIn("74081253", json.dumps(events))
+        for kind in ("access_granted", "door_action_executed", "door_lock_opened"):
+            rows = [e for e in events if e["event_type"] == kind]
+            self.assertEqual([e["credential_type"] for e in rows], ["fingerprint", "keypad"])
+            for row in rows:
+                self.assertEqual(row["door_id"], "front_door")
+                self.assertEqual(row["entity_id"], "lock.front_door")
+                self.assertEqual(row["source"], "access_manager")
+                if kind == "door_lock_opened":
+                    self.assertEqual(
+                        (row["previous_state"], row["new_state"]), ("unlocked", "open")
+                    )
+        physical = [e for e in events if e["entity_id"] == contact]
+        self.assertEqual([e["event_type"] for e in physical], [
+            "door_physically_opened", "door_physically_closed",
+        ])
+        self.assertTrue(all(e["source"] == "external" and e["credential_type"] is None
+                            for e in physical))
+
+    async def test_latch_settling_does_not_consume_a_new_access_command(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        await self._report_states(admin, "locked", "open")
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|6|7|90|open", "front_reader")
+        await self._report_states(admin, "open", "unlocking", "unlocked", "opening", "open")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual([(e["source"], e["credential_type"]) for e in openings], [
+            ("access_manager", "fingerprint"), ("external", None),
+        ])
+        self.assertEqual([e["new_state"] for e in openings], ["open", "open"])
+
+    async def test_lock_reconnection_discards_pending_attribution(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|7|7|90|open", "front_reader")
+        await self._report_states(admin, "locked", "opening", "unavailable", "locked", "open")
+        rows = [e for e in self.registry.events() if e["event_type"].startswith("door_lock_")]
+        self.assertEqual([e["event_type"] for e in rows], ["door_lock_opened"])
+        self.assertEqual(rows[0]["source"], "external")
+        self.assertIsNone(rows[0]["credential_type"])
+
+    async def test_nuki_external_open_settling_does_not_hide_next_unlock(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        await self._report_states(
+            admin, "locked", "open", "unlocking", "unlocked",
+            "locking", "locked", "unlocking", "unlocked",
+        )
+        rows = list(reversed(self.registry.events()))
+        self.assertEqual([e["event_type"] for e in rows], [
+            "door_lock_opened", "door_lock_closed", "door_lock_opened",
+        ])
+        self.assertEqual([e["new_state"] for e in rows], ["open", "locked", "unlocked"])
+        self.assertTrue(all(e["source"] == "external" and e["credential_type"] is None
+                            for e in rows))
+
+    async def test_delayed_open_is_correlated_only_with_the_commanded_door(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.create_door("back_door", "Back door", "lock.back_door", "open")
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|2|7|90|default", "front_reader")
+        self.ha.recent_door_commands["lock.front_door"]["created_at"] -= 11
+        await self._report_states(admin, "locked", "open", entity="lock.back_door")
+        await self._report_states(admin, "locked", "opening", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual([(e["door_id"], e["source"], e["credential_type"]) for e in openings], [
+            ("front_door", "access_manager", "fingerprint"),
+            ("back_door", "external", None),
+        ])
+
+    async def test_jam_and_aborted_movements_do_not_create_false_successes(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|4|7|90|unlock", "front_reader")
+        await self._report_states(admin, "locked", "unlocking", "locked")
+        self.assertNotIn("lock.front_door", self.ha.recent_door_commands)
+        await self.ha.process_access_event("matched|5|7|90|open", "front_reader")
+        await self._report_states(admin, "locked", "opening", "jammed", "jammed")
+        rows = [e for e in self.registry.events() if e["event_type"].startswith("door_lock_")]
+        self.assertEqual([e["event_type"] for e in rows], ["door_lock_jammed"])
+        self.assertEqual(rows[0]["source"], "access_manager")
+        self.assertEqual(rows[0]["credential_type"], "fingerprint")
+        self.assertNotIn("lock.front_door", self.ha.recent_door_commands)
+
+    async def test_expired_command_cannot_claim_a_later_manual_unlock(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|3|7|90|default", "front_reader")
+        pending = self.ha.recent_door_commands["lock.front_door"]
+        pending["created_at"] -= APP.DOOR_COMMAND_CORRELATION_SECONDS + 1
+        await self._report_states(admin, "locked", "unlocked")
+        event = self.registry.events()[0]
+        self.assertEqual(event["event_type"], "door_lock_opened")
+        self.assertEqual(event["source"], "external")
+        self.assertIsNone(event["credential_type"])
+
     async def test_access_manager_door_command_is_correlated_with_state_change(self):
         admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
         admin.registry = self.registry
@@ -2056,6 +2276,10 @@ class RegistryMigrationTests(unittest.TestCase):
                 );
                 """
             )
+            connection.execute(
+                "INSERT INTO events(occurred_at, event_type, detail) VALUES (?, ?, ?)",
+                (APP.now_iso(), "access_granted", "Legacy entry"),
+            )
             connection.commit()
             connection.close()
 
@@ -2071,8 +2295,12 @@ class RegistryMigrationTests(unittest.TestCase):
                 ).fetchall()
             }
             self.assertTrue({
-                "door_id", "entity_id", "source", "previous_state", "new_state"
+                "door_id", "entity_id", "source", "previous_state", "new_state",
+                "credential_type",
             }.issubset(event_columns))
+            legacy = registry.events()[0]
+            self.assertEqual(legacy["detail"], "Legacy entry")
+            self.assertIsNone(legacy["credential_type"])
             registry.connection.close()
 
     def test_pre_release_plaintext_credentials_are_encrypted_and_scrubbed(self):

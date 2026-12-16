@@ -1,7 +1,10 @@
 import asyncio
 import base64
+import csv
 import hashlib
 import hmac
+import io
+import ipaddress
 import json
 import logging
 import os
@@ -13,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, urlparse
 from pathlib import Path
 from collections.abc import Mapping
+from contextlib import closing
+from contextvars import ContextVar
 
 from aiohttp import (
     ClientError,
@@ -27,11 +32,16 @@ from ruamel.yaml import YAML
 
 
 PORT = 8099
+# Supervisor's documented Ingress proxy, not a site-specific reader/host IP.
+INGRESS_PROXY = ipaddress.ip_address("172.30.32.2")
 DATA_DIR = Path("/data")
 DB_PATH = DATA_DIR / "fingerprint_admin.db"
 HA_API = "http://supervisor/core/api"
 HA_WS = "ws://supervisor/core/websocket"
 TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+# Set only after the existing Ingress/admin gate; never a global session cache.
+DEVICE_BUILDER_INGRESS = ContextVar("device_builder_ingress", default=None)
+DEVICE_BUILDER_METADATA = ContextVar("device_builder_metadata", default=None)
 APP_VERSION = os.environ.get("ACCESS_MANAGER_VERSION") or "development"
 READER_FIRMWARE_VERSION = "0.6.3"
 READER_FIRMWARE_REF = f"firmware-v{READER_FIRMWARE_VERSION}"
@@ -47,6 +57,8 @@ READER_FIRMWARE_FILES = {
 OPTIONS_PATH = DATA_DIR / "options.json"
 INDEX_PATH = Path(__file__).with_name("index.html")
 ASSETS_PATH = Path(__file__).with_name("assets")
+LOG_RETENTION_DAYS = (1, 7, 14, 30, 90, 180, 365)
+LOG_CAPACITY = 10_000
 
 LOG_LEVELS = {
     "debug": logging.DEBUG,
@@ -105,19 +117,19 @@ def configured_log_level(path=OPTIONS_PATH):
 LOG_LEVEL = configured_log_level()
 
 LABELS = {
-    "slot": ("ID huella a registrar",),
-    "enroll": ("Registrar huella",),
-    "cancel": ("Cancelar registro",),
-    "delete": ("Borrar huella seleccionada",),
-    "access_event": ("Evento huella",),
-    "management_event": ("Evento gestion huella", "Evento gestión huella"),
-    "name_registry": ("Gestion nombres huella", "Gestión nombres huella"),
-    "fingerprint_count": ("Huellas guardadas",),
-    "reader_status": ("Estado lector",),
-    "reader_capacity": ("Capacidad lector",),
-    "last_finger_id": ("Ultimo ID huella", "Último ID huella"),
-    "last_confidence": ("Ultima confianza", "Última confianza"),
-    "device_status": ("Estado conexion", "Estado conexión"),
+    "slot": ("Fingerprint ID", "ID huella a registrar"),
+    "enroll": ("Enroll fingerprint", "Registrar huella"),
+    "cancel": ("Cancel fingerprint enrollment", "Cancelar registro"),
+    "delete": ("Delete selected fingerprint", "Borrar huella seleccionada"),
+    "access_event": ("Fingerprint access event", "Evento huella"),
+    "management_event": ("Fingerprint management event", "Evento gestion huella", "Evento gestión huella"),
+    "name_registry": ("Fingerprint name registry", "Gestion nombres huella", "Gestión nombres huella"),
+    "fingerprint_count": ("Stored fingerprints", "Huellas guardadas"),
+    "reader_status": ("Reader status", "Estado lector"),
+    "reader_capacity": ("Reader capacity", "Capacidad lector"),
+    "last_finger_id": ("Last fingerprint ID", "Ultimo ID huella", "Último ID huella"),
+    "last_confidence": ("Last confidence", "Ultima confianza", "Última confianza"),
+    "device_status": ("Reader connection", "Estado conexion", "Estado conexión"),
     "assigned_door": ("Access Manager door ID",),
     "display_event": ("Access Manager display event",),
     "firmware_version": ("Fingerprint reader firmware version",),
@@ -163,6 +175,11 @@ logging.basicConfig(
 )
 LOGGER = logging.getLogger("fingerprint_admin")
 DELETE_RETRY_SECONDS = 30
+FIRMWARE_TERMINAL_STATUSES = (
+    "completed", "completed_verified", "queued_update_armed", "version_not_confirmed",
+    "device_did_not_reconnect", "compile_failed", "upload_failed",
+    "validation_failed", "failed", "cancelled",
+)
 DOOR_ACTIONS = {
     "lock": ("open", "unlock", "lock"),
     "switch": ("turn_on",),
@@ -182,7 +199,10 @@ DENIED_ATTEMPT_THRESHOLDS = (1, 2, 3, 5, 10)
 DENIED_ATTEMPT_WINDOWS = (1, 2, 5, 10, 15, 30)
 KEYPAD_PACKET_SETTLE_SECONDS = 0.1
 KEYPAD_PACKET_MAX_SPAN_SECONDS = 2.0
-DOOR_COMMAND_CORRELATION_SECONDS = 10.0
+# Allow the HA request timeout (15 s) plus a short MQTT reporting delay.
+DOOR_COMMAND_CORRELATION_SECONDS = 20.0
+DOOR_MOVEMENT_SECONDS = 30.0
+DOOR_CREDENTIAL_TYPES = {"fingerprint", "keypad", "shared_keypad", "mobile_nfc"}
 DISPLAY_EVENT_KINDS = {"door_opened", "credential_captured", "keypad_denied"}
 DISPLAY_OPENING_ACTIONS = {"open", "unlock", "turn_on", "press", "open_cover"}
 
@@ -194,6 +214,21 @@ def now_iso():
 def normalized(value):
     text = unicodedata.normalize("NFKD", str(value or ""))
     return "".join(char for char in text if not unicodedata.combining(char)).lower().strip()
+
+
+def request_from_ingress(request):
+    """Trust the TCP peer, never client-supplied forwarding headers."""
+    transport = request.transport
+    peer = transport.get_extra_info("peername") if transport else None
+    if not isinstance(peer, tuple) or not peer:
+        return False
+    try:
+        address = ipaddress.ip_address(peer[0])
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        address = address.ipv4_mapped or address
+    return address == INGRESS_PROXY
 
 
 def esphome_secret_keys(payload):
@@ -621,14 +656,18 @@ class ExternalDeviceBuilderTransport(DeviceBuilderTransport):
 
 
 class HomeAssistantIngressTransport(DeviceBuilderTransport):
-    """Ephemeral local Ingress transport; it never stores a URL, cookie or token."""
+    """Request-scoped browser capability, kept in memory only for its jobs."""
 
     KNOWN_SLUGS = {"a0d7b954_esphome", "esphome", "esphome_beta", "esphome_dev"}
 
     def __init__(self, home_assistant):
         self.home_assistant = home_assistant
+        self.ingress_context = DEVICE_BUILDER_INGRESS.get()
+        self.addon_info = DEVICE_BUILDER_METADATA.get()
         self.server_info = {}
         self.status = {"mode": "local_ingress", "status": "detecting"}
+        # Jobs belong to the HA client lifetime, not a transient transport/follower.
+        self.dashboard_jobs = getattr(home_assistant, "dashboard_jobs", {})
 
     @staticmethod
     def _unwrap(response):
@@ -636,40 +675,44 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
             return response.get("data")
         return response
 
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, value):
+        self._status = dict(value)
+        if hasattr(self.home_assistant, "__dict__"):
+            # Public metadata only: never retain the transport/capability here.
+            self.home_assistant.local_device_builder_status = dict(value)
+
     async def _discover(self):
         self.status = {"mode": "local_ingress", "status": "detecting"}
-        result = self._unwrap(await self.home_assistant.supervisor_api("GET", "/addons"))
-        addons = result.get("addons", []) if isinstance(result, Mapping) else []
-        candidates = []
-        for addon in addons if isinstance(addons, list) else []:
-            if not isinstance(addon, Mapping):
-                continue
-            slug = str(addon.get("slug") or "").lower()
-            name = str(addon.get("name") or "").lower()
-            repository = str(addon.get("repository") or "").lower()
-            is_known = slug in self.KNOWN_SLUGS
-            is_named = "esphome" in name or "esphome" in slug
-            if is_known or (is_named and ("device builder" in name or "esphome" in repository)):
-                candidates.append(addon)
-        if not candidates:
-            self.status = {"mode": "local_ingress", "status": "not_installed"}
-            raise DeviceBuilderError("ESPHome Device Builder is not installed", "not_installed")
-        started = [item for item in candidates if str(item.get("state")) == "started"]
-        addon = (started or candidates)[0]
-        if str(addon.get("state")) != "started":
-            self.status = {
-                "mode": "local_ingress", "status": "stopped",
-                "addon": str(addon.get("slug") or ""),
-            }
-            raise DeviceBuilderError("ESPHome Device Builder is stopped", "stopped")
-        slug = str(addon.get("slug") or "").strip()
-        details = self._unwrap(
-            await self.home_assistant.supervisor_api("GET", f"/addons/{slug}/info")
-        )
+        if not self.ingress_context:
+            self.status = {"mode": "local_ingress", "status": "session_required"}
+            raise DeviceBuilderError("Reconnect ESPHome from the Home Assistant panel", "session_required")
+        user, slug, _session = self.ingress_context
+        try:
+            authorized = await self.home_assistant.ingress_user_is_admin(user)
+        except Exception:
+            raise DeviceBuilderError("Home Assistant authorization is unavailable", "unauthorized") from None
+        if not authorized:
+            raise DeviceBuilderError("The Device Builder user is no longer an administrator", "unauthorized")
+        # Supervisor blocks ALL supervisor/* commands on an app's Core proxy,
+        # including metadata reads. The already-authorized browser delegates
+        # only this selected app's metadata; Supervisor validates the bearer.
+        details = self.addon_info
         if not isinstance(details, Mapping):
             self.status = {"mode": "local_ingress", "status": "ingress_unavailable"}
             raise DeviceBuilderError("Could not read ESPHome Device Builder details", "ingress_unavailable")
-        addon = {**dict(addon), **details}
+        addon = {**details, "slug": slug}
+        name = str(addon.get("name") or "").lower()
+        repository = str(addon.get("repository") or "").lower()
+        if not (slug in self.KNOWN_SLUGS or (
+            ("esphome" in slug or "esphome" in name)
+            and ("device builder" in name or "esphome" in repository)
+        )):
+            raise DeviceBuilderError("The selected app is not ESPHome Device Builder", "incompatible")
         if str(addon.get("state")) != "started":
             self.status = {
                 "mode": "local_ingress", "status": "stopped", "addon": slug,
@@ -691,11 +734,9 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
         return token
 
     async def _session(self):
-        response = self._unwrap(await self.home_assistant.supervisor_api("POST", "/ingress/session", {}))
-        session = str(response.get("session") or "") if isinstance(response, Mapping) else ""
-        if not session:
-            raise DeviceBuilderError("Could not create a temporary Ingress session", "ingress_unavailable")
-        return session
+        if not self.ingress_context:
+            raise DeviceBuilderError("Reconnect ESPHome from the Home Assistant panel", "session_required")
+        return self.ingress_context[2]
 
     async def _websocket_command(
         self, command, args=None, on_event=None, streaming=False
@@ -846,11 +887,8 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
             code = "incompatible_api"
         else:
             code = "unavailable"
-        detail = str(body or "").strip().replace("\n", " ")[:240]
         return DeviceBuilderError(
-            f"ESPHome Dashboard request failed ({response_status})"
-            + (f": {detail}" if detail else ""),
-            code,
+            f"ESPHome Dashboard request failed ({response_status})", code,
         )
 
     async def _dashboard_request(self, method, path, text_body=None, json_body=None):
@@ -913,7 +951,10 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
                             if asyncio.iscoroutine(callback_result):
                                 await callback_result
                         if event.get("event") == "exit":
-                            code = int(event.get("code") or 0)
+                            raw_code = event.get("code")
+                            if isinstance(raw_code, bool) or not isinstance(raw_code, (int, str)) or not re.fullmatch(r"-?[0-9]+", str(raw_code)):
+                                raise DeviceBuilderError("Dashboard did not report a valid process exit code", "incompatible_api")
+                            code = int(raw_code)
                             return {
                                 "success": code == 0,
                                 "status": "completed" if code == 0 else "failed",
@@ -930,14 +971,73 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
 
     @staticmethod
     def _dashboard_job_id(endpoint, configuration):
-        return f"dashboard:{endpoint}:{validate_esphome_configuration(configuration)}"
+        return f"dashboard:{endpoint}:{secrets.token_urlsafe(12)}:{validate_esphome_configuration(configuration)}"
 
     @staticmethod
     def _dashboard_job(job_id):
-        match = re.fullmatch(r"dashboard:(compile|run):(.+)", str(job_id or ""))
+        match = re.fullmatch(r"dashboard:(compile|run):(?:[A-Za-z0-9_-]{16}:)?(.+)", str(job_id or ""))
         if not match:
             raise DeviceBuilderError("Unknown local ESPHome Dashboard job", "incompatible_api")
         return match.group(1), validate_esphome_configuration(match.group(2))
+
+    async def _run_dashboard_job(self, job):
+        async def publish(name, data):
+            job["sequence"] += 1
+            job["events"].append((job["sequence"], name, data))
+            job["events"] = job["events"][-80:]
+            job["changed"].set()
+
+        try:
+            args = {"configuration": job["configuration"]}
+            if job["endpoint"] == "run":
+                args["port"] = "OTA"
+            job["result"] = await self._dashboard_process(job["endpoint"], args, publish)
+        except asyncio.CancelledError:
+            job["error"] = DeviceBuilderError(
+                "Dashboard operation was interrupted; verify the device before starting another operation",
+                "job_interrupted",
+            )
+        except DeviceBuilderError as error:
+            job["error"] = DeviceBuilderError(str(error), "job_interrupted" if error.code == "unavailable" else error.code)
+        except Exception:
+            job["error"] = DeviceBuilderError("Dashboard operation failed", "job_failed")
+        finally:
+            self.ingress_context = None
+            self.addon_info = None
+            DEVICE_BUILDER_INGRESS.set(None)
+            DEVICE_BUILDER_METADATA.set(None)
+            job.pop("task", None)
+            job["done"] = True
+            job["changed"].set()
+
+    async def _follow_dashboard_job(self, job_id, on_event=None):
+        self._dashboard_job(job_id)
+        job = self.dashboard_jobs.get(str(job_id))
+        if job is None:
+            # After a restart there is no supported way to reattach a legacy
+            # spawn socket. Replaying a spawn here could flash a device twice.
+            raise DeviceBuilderError(
+                "The legacy Dashboard job cannot be resumed after restart; verify its result before retrying",
+                "job_not_found",
+            )
+        sequence = 0
+        while True:
+            for number, name, data in tuple(job["events"]):
+                if number <= sequence:
+                    continue
+                sequence = number
+                if on_event:
+                    result = on_event(name, data)
+                    if asyncio.iscoroutine(result):
+                        await result
+            if job["done"]:
+                if job.get("error"):
+                    raise DeviceBuilderError(str(job["error"]), job["error"].code) from None
+                return job["result"]
+            job["changed"].clear()
+            if job["sequence"] != sequence or job["done"]:
+                continue
+            await job["changed"].wait()
 
     async def _legacy_dashboard_command(
         self, command, args=None, on_event=None, streaming=False
@@ -949,7 +1049,12 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
         if command == "config/get_preferences":
             return {"transport": "dashboard_http"}
         if command == "firmware/get_jobs":
-            return []
+            return [
+                {"job_id": job_id, "configuration": job["configuration"],
+                 "status": "running" if not job["done"] else "completed" if not job.get("error") and (job.get("result") or {}).get("success") is True else "failed"}
+                for job_id, job in self.dashboard_jobs.items()
+                if not configuration or job["configuration"] == configuration
+            ]
         if command == "config/get_secrets":
             return await self._dashboard_request("GET", "secret_keys")
         if command == "devices/get_config":
@@ -988,24 +1093,42 @@ class HomeAssistantIngressTransport(DeviceBuilderTransport):
         if command in {"firmware/compile", "firmware/install"}:
             configuration = validate_esphome_configuration(configuration)
             endpoint = "run" if command == "firmware/install" else "compile"
-            return {"job_id": self._dashboard_job_id(endpoint, configuration)}
+            if any(not job["done"] and job["configuration"] == configuration for job in self.dashboard_jobs.values()):
+                raise DeviceBuilderError("An operation is already running for this configuration", "job_busy")
+            if len(self.dashboard_jobs) >= 128:
+                for job_id in list(self.dashboard_jobs):
+                    if self.dashboard_jobs[job_id]["done"]:
+                        del self.dashboard_jobs[job_id]
+                        break
+                else:
+                    raise DeviceBuilderError("Too many active Dashboard operations", "job_busy")
+            job_id = self._dashboard_job_id(endpoint, configuration)
+            job = {"endpoint": endpoint, "configuration": configuration, "sequence": 0,
+                   "events": [], "changed": asyncio.Event(), "done": False, "result": None, "error": None}
+            self.dashboard_jobs[job_id] = job
+            job["task"] = asyncio.create_task(self._run_dashboard_job(job))
+            return {"job_id": job_id}
         if command == "firmware/follow_job":
-            endpoint, configuration = self._dashboard_job(args.get("job_id"))
-            spawn_args = {"configuration": configuration}
-            if endpoint == "run":
-                spawn_args["port"] = "OTA"
-            return await self._dashboard_process(endpoint, spawn_args, on_event)
+            return await self._follow_dashboard_job(args.get("job_id"), on_event)
         raise DeviceBuilderError("Unsupported local ESPHome Dashboard command", "incompatible_api")
 
     async def command(self, command, args=None, on_event=None, streaming=False):
         try:
-            return await self._websocket_command(
-                command, args, on_event=on_event, streaming=streaming
-            )
-        except _LegacyDashboardRequired:
-            return await self._legacy_dashboard_command(
-                command, args, on_event=on_event, streaming=streaming
-            )
+            if command == "firmware/follow_job" and str((args or {}).get("job_id", "")).startswith("dashboard:"):
+                return await self._legacy_dashboard_command(command, args, on_event, streaming)
+            try:
+                return await self._websocket_command(
+                    command, args, on_event=on_event, streaming=streaming
+                )
+            except _LegacyDashboardRequired:
+                return await self._legacy_dashboard_command(
+                    command, args, on_event=on_event, streaming=streaming
+                )
+        except DeviceBuilderError as error:
+            # Discovery/session failures happen before the socket handlers too.
+            # Do not leave the panel stuck at "detecting" after a rejection.
+            self.status = {**self.status, "status": error.code}
+            raise
 
 
 class DeviceBuilderClient(DeviceBuilderProtocol):
@@ -1015,11 +1138,126 @@ class DeviceBuilderClient(DeviceBuilderProtocol):
         super().__init__(ExternalDeviceBuilderTransport(base_url, token, username, password))
 
 
+class ActivityQuery:
+    """Bounded, read-only activity search shared by the panel and CSV download."""
+
+    # Explicit public columns, also used as CSV headers. Future private
+    # columns in either table must not become part of the export by default.
+    projection = (
+        "e.id, e.occurred_at, e.event_type, e.door_id, d.name AS door_name, e.entity_id, "
+        "e.source, e.previous_state, e.new_state, e.slot, e.confidence, e.detail, "
+        "e.credential_type"
+    )
+    tables = " FROM events e LEFT JOIN doors d ON d.id = e.door_id "
+
+    def __init__(self, payload, cutoff):
+        if not isinstance(payload, dict) or set(payload) - {
+            "page", "page_size", "snapshot", "query", "event_type", "door_id",
+            "start", "end", "translated_types",
+        }:
+            raise ValueError("Invalid activity filters")
+        self.page = payload.get("page", 1)
+        self.page_size = payload.get("page_size", 25)
+        self.snapshot = payload.get("snapshot")
+        if (type(self.page) is not int or not 1 <= self.page <= LOG_CAPACITY
+                or type(self.page_size) is not int or self.page_size not in (10, 25, 50, 100)
+                or ("snapshot" in payload and (
+                    type(self.snapshot) is not int or not 0 <= self.snapshot <= 2**63 - 1
+                ))):
+            raise ValueError("Invalid activity page")
+        for key in ("query", "event_type", "door_id", "start", "end"):
+            value = payload.get(key, "")
+            if not isinstance(value, str) or len(value) > 160 or re.search(r"[\x00\ud800-\udfff]", value):
+                raise ValueError("Invalid activity filter")
+        translated = payload.get("translated_types", [])
+        if (not isinstance(translated, list) or len(translated) > 128
+                or any(not isinstance(item, str) or len(item) > 128
+                       or re.search(r"[\x00\ud800-\udfff]", item) for item in translated)):
+            raise ValueError("Invalid activity labels")
+        start, end = payload.get("start"), payload.get("end")
+        for value in (start, end):
+            if value:
+                if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", value):
+                    raise ValueError("Invalid UTC date")
+                datetime.fromisoformat(value)
+        if start and end and start >= end:
+            raise ValueError("Invalid date range")
+
+        conditions = ["e.id <= ?", "e.occurred_at >= ?"]
+        self.params = [max(start or "", cutoff)]
+        if end:
+            conditions.append("e.occurred_at < ?")
+            self.params.append(end)
+        for key in ("event_type", "door_id"):
+            if payload.get(key):
+                conditions.append(f"e.{key} = ?")
+                self.params.append(payload[key])
+        query = normalized(payload.get("query"))
+        if query:
+            # Use literal substring matching. A search for % or _ is not a wildcard.
+            search = (
+                "instr(activity_text(e.detail, e.door_id, d.name, e.entity_id, "
+                "e.event_type, e.source, e.previous_state, e.new_state, e.slot, e.credential_type), ?)"
+            )
+            self.params.append(query)
+            if translated:
+                search += " OR e.event_type IN (" + ",".join("?" for _ in translated) + ")"
+                self.params.extend(translated)
+            conditions.append(f"({search})")
+        self.where = " WHERE " + " AND ".join(conditions) + " ORDER BY e.id DESC"
+
+    @staticmethod
+    def csv_value(value):
+        if isinstance(value, str):
+            # Neutralize spreadsheet formulas even after leading whitespace.
+            if re.match(r"^[\s\x00-\x1f\ufeff]*[=+\-@＝＋－＠]", value):
+                return "'" + value
+        return value
+
+    def run(self, path, export=False):
+        # A separate WAL snapshot keeps slow text scans and CSV formatting off the
+        # event loop and never shares the registry's writable connection across threads.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.create_function("activity_text", -1, lambda *values: normalized(
+                " ".join(str(value) for value in values if value is not None)
+            ))
+            db.execute("BEGIN")
+            latest = db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+            snapshot = latest if self.snapshot is None else min(self.snapshot, latest)
+            params = [snapshot, *self.params]
+            select = "SELECT " + self.projection + self.tables
+            if export:
+                output = io.StringIO(newline="")
+                writer = csv.writer(output, quoting=csv.QUOTE_ALL)
+                rows = db.execute(select + self.where, params)
+                writer.writerow(column[0] for column in rows.description)
+                for row in rows:
+                    writer.writerow(self.csv_value(value) for value in row)
+                return output.getvalue().encode("utf-8-sig")
+
+            # Scan a maximum of 10,000 IDs once, then read details for just one page.
+            ids = [row[0] for row in db.execute("SELECT e.id" + self.tables + self.where, params)]
+            total = len(ids)
+            page = min(self.page, max(1, (total + self.page_size - 1) // self.page_size))
+            offset = (page - 1) * self.page_size
+            page_ids = ids[offset:offset + self.page_size]
+            events = []
+            if page_ids:
+                sql = select + " WHERE e.id IN (" + ",".join("?" for _ in page_ids) + ") ORDER BY e.id DESC"
+                events = [dict(row) for row in db.execute(sql, page_ids)]
+            return {
+                "events": events, "page": page, "page_size": self.page_size,
+                "total": total, "snapshot": snapshot,
+            }
+
+
 class Registry:
     def __init__(self, path):
         self._credential_cipher = None
         self._esphome_cipher = None
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = Path(path).resolve()
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(
@@ -1047,8 +1285,10 @@ class Registry:
                 entity_id TEXT,
                 source TEXT,
                 previous_state TEXT,
-                new_state TEXT
+                new_state TEXT,
+                credential_type TEXT
             );
+            CREATE INDEX IF NOT EXISTS events_occurred_at ON events(occurred_at);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -1321,7 +1561,8 @@ class Registry:
             row[1] for row in self.connection.execute("PRAGMA table_info(events)").fetchall()
         }
         for column in (
-            "door_id", "entity_id", "source", "previous_state", "new_state"
+            "door_id", "entity_id", "source", "previous_state", "new_state",
+            "credential_type",
         ):
             if column not in event_columns:
                 self.connection.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
@@ -1339,6 +1580,7 @@ class Registry:
             row[1] for row in self.connection.execute("PRAGMA table_info(people)").fetchall()
         }
         people_migrations = {
+            "ha_person_id": "TEXT",
             "ha_link_status": "TEXT NOT NULL DEFAULT 'unlinked'",
             "ha_auto_link_disabled": "INTEGER NOT NULL DEFAULT 0",
             "deletion_requested_at": "TEXT",
@@ -1351,6 +1593,10 @@ class Registry:
                 self.connection.execute(
                     f"ALTER TABLE people ADD COLUMN {column} {definition}"
                 )
+        self.connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_people_ha_person_id "
+            "ON people(ha_person_id)"
+        )
         self.connection.execute(
             """
             UPDATE people SET ha_link_status = CASE
@@ -1871,7 +2117,22 @@ class Registry:
             raise ValueError("A person with that name already exists")
         return self.ensure_person(name)
 
-    def link_ha_person(self, person_id, entity_id):
+    def create_linked_person(self, name, entity_id, ha_person_id):
+        if not normalized(name) or not str(entity_id).startswith("person.") or not ha_person_id:
+            raise ValueError("A name and verified Home Assistant Person are required")
+        timestamp = now_iso()
+        try:
+            with self.connection:
+                cursor = self.connection.execute(
+                    "INSERT INTO people(name, normalized_name, ha_person_entity_id, ha_person_id, "
+                    "ha_link_status, created_at, updated_at) VALUES (?, ?, ?, ?, 'linked', ?, ?)",
+                    (str(name).strip(), normalized(name), entity_id, str(ha_person_id), timestamp, timestamp),
+                )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("That name or Home Assistant Person is already linked") from error
+        return cursor.lastrowid
+
+    def link_ha_person(self, person_id, entity_id, ha_person_id=None):
         person = self.person(person_id)
         if not person:
             raise ValueError("Person not found")
@@ -1881,10 +2142,17 @@ class Registry:
         if not entity_id.startswith("person."):
             raise ValueError("Invalid Home Assistant Person entity")
         previous = person.get("ha_person_entity_id")
+        stable_id = str(ha_person_id or "").strip() or None
+        if stable_id is None and previous == entity_id:
+            stable_id = person.get("ha_person_id")
+        identity_changed = (
+            person.get("ha_person_id") is not None
+            and person["ha_person_id"] != stable_id
+        )
         suspended = 0
         try:
             with self.connection:
-                if previous != entity_id:
+                if previous != entity_id or identity_changed:
                     cursor = self.connection.execute(
                         """
                         UPDATE mobile_nfc_permissions
@@ -1897,11 +2165,11 @@ class Registry:
                     suspended = cursor.rowcount
                 self.connection.execute(
                     """
-                    UPDATE people SET ha_person_entity_id = ?,
+                    UPDATE people SET ha_person_entity_id = ?, ha_person_id = ?,
                         ha_link_status = 'linked', ha_auto_link_disabled = 0,
                         updated_at = ? WHERE id = ?
                     """,
-                    (entity_id, now_iso(), person_id),
+                    (entity_id, stable_id, now_iso(), person_id),
                 )
         except sqlite3.IntegrityError as error:
             raise ValueError(
@@ -1932,7 +2200,7 @@ class Registry:
             )
             self.connection.execute(
                 """
-                UPDATE people SET ha_person_entity_id = NULL,
+                UPDATE people SET ha_person_entity_id = NULL, ha_person_id = NULL,
                     ha_link_status = 'unlinked', ha_auto_link_disabled = 1,
                     updated_at = ? WHERE id = ?
                 """,
@@ -1950,18 +2218,27 @@ class Registry:
             if not isinstance(item, dict):
                 continue
             entity_id = str(item.get("entity_id") or "").strip()
-            if not entity_id and item.get("id"):
-                entity_id = f"person.{item['id']}"
             if not entity_id.startswith("person."):
                 continue
             result.append({
                 "entity_id": entity_id,
+                "ha_person_id": str(item.get("ha_person_id") or item.get("id") or "").strip() or None,
                 "name": str(item.get("name") or entity_id.split(".", 1)[1]),
             })
-        return result
+        entity_counts = {}
+        id_counts = {}
+        for item in result:
+            entity_counts[item["entity_id"]] = entity_counts.get(item["entity_id"], 0) + 1
+            if item["ha_person_id"]:
+                id_counts[item["ha_person_id"]] = id_counts.get(item["ha_person_id"], 0) + 1
+        return [
+            item for item in result
+            if entity_counts[item["entity_id"]] == 1
+            and (not item["ha_person_id"] or id_counts[item["ha_person_id"]] == 1)
+        ]
 
     def reconcile_ha_people(self, ha_people, api_ready):
-        """Reconcile only against a validated, fresh person/list response."""
+        """Match HA's immutable Person ID, allowing verified entity renames."""
         rows = self.connection.execute(
             "SELECT * FROM people WHERE status != 'archived'"
         ).fetchall()
@@ -1971,20 +2248,25 @@ class Registry:
                     state = (
                         "unknown" if row["ha_person_entity_id"] else "unlinked"
                     )
-                    self.connection.execute(
-                        "UPDATE people SET ha_link_status = ? WHERE id = ?",
-                        (state, row["id"]),
-                    )
+                    if state != row["ha_link_status"]:
+                        self.connection.execute(
+                            "UPDATE people SET ha_link_status = ? WHERE id = ?",
+                            (state, row["id"]),
+                        )
             return
         items = self.normalized_ha_people(ha_people)
         available = {item["entity_id"]: item for item in items}
+        by_id = {item["ha_person_id"]: item for item in items if item["ha_person_id"]}
         exact = {}
-        for entity_id, item in available.items():
-            exact.setdefault(normalized(item["name"]), []).append(entity_id)
+        for item in items:
+            exact.setdefault(normalized(item["name"]), []).append(item)
         timestamp = now_iso()
         with self.connection:
             for row in rows:
                 entity_id = row["ha_person_entity_id"]
+                stable_id = row["ha_person_id"]
+                # Never adopt a new identity merely because it reuses an entity ID.
+                item = by_id.get(stable_id) if stable_id else available.get(entity_id)
                 if (
                     row["status"] == "active"
                     and not entity_id
@@ -1992,26 +2274,42 @@ class Registry:
                 ):
                     candidates = exact.get(normalized(row["name"]), [])
                     if len(candidates) == 1:
-                        entity_id = candidates[0]
-                        try:
+                        item = candidates[0]
+                state = "missing" if entity_id else "unlinked"
+                if item:
+                    try:
+                        self.connection.execute(
+                            """
+                            UPDATE people SET ha_person_entity_id = ?, ha_person_id = ?,
+                                updated_at = ? WHERE id = ?
+                                AND (ha_person_entity_id IS NOT ? OR ha_person_id IS NOT ?)
+                            """,
+                            (
+                                item["entity_id"], item["ha_person_id"], timestamp, row["id"],
+                                item["entity_id"], item["ha_person_id"],
+                            ),
+                        )
+                    except sqlite3.IntegrityError:
+                        # Another local identity already owns this binding.
+                        pass
+                    else:
+                        state = "linked"
+                        if stable_id and entity_id != item["entity_id"]:
+                            # Only a verified rename carries existing NFC grants.
+                            # Suspended/revoked grants remain suspended/revoked.
                             self.connection.execute(
                                 """
-                                UPDATE people SET ha_person_entity_id = ?,
-                                    updated_at = ? WHERE id = ?
+                                UPDATE mobile_nfc_permissions
+                                SET ha_person_entity_id = ?, updated_at = ?
+                                WHERE person_id = ? AND ha_person_entity_id = ?
                                 """,
-                                (entity_id, timestamp, row["id"]),
+                                (item["entity_id"], timestamp, row["id"], entity_id),
                             )
-                        except sqlite3.IntegrityError:
-                            entity_id = None
-                state = (
-                    "unlinked" if not entity_id
-                    else "linked" if entity_id in available
-                    else "missing"
-                )
-                self.connection.execute(
-                    "UPDATE people SET ha_link_status = ? WHERE id = ?",
-                    (state, row["id"]),
-                )
+                if state != row["ha_link_status"]:
+                    self.connection.execute(
+                        "UPDATE people SET ha_link_status = ? WHERE id = ?",
+                        (state, row["id"]),
+                    )
 
     def auto_link_ha_people(self, ha_people):
         self.reconcile_ha_people(ha_people, True)
@@ -2234,7 +2532,7 @@ class Registry:
                 """
                 UPDATE people SET status = 'archived', archived_at = ?,
                     deletion_completed = deletion_total,
-                    ha_person_entity_id = NULL,
+                    ha_person_entity_id = NULL, ha_person_id = NULL,
                     ha_link_status = 'unlinked',
                     ha_auto_link_disabled = 1, updated_at = ?
                 WHERE id = ? AND status = 'deletion_pending'
@@ -2849,21 +3147,36 @@ class Registry:
         self.connection.commit()
         return cursor.rowcount > 0
 
+    def add_reader_event(
+        self, reader, event_type, credential_type, detail=None, slot=None, confidence=None,
+    ):
+        door_id = reader.get("door_id") if reader else None
+        door = self.connection.execute(
+            "SELECT entity_id FROM doors WHERE id = ?", (door_id,)
+        ).fetchone()
+        self.add_event(
+            event_type, slot, confidence, detail, door_id=door_id,
+            entity_id=door["entity_id"] if door else None,
+            source="access_manager", credential_type=credential_type,
+        )
+
     def add_event(
         self, event_type, slot=None, confidence=None, detail=None, *, door_id=None,
         entity_id=None, source=None, previous_state=None, new_state=None,
+        credential_type=None,
     ):
         self.connection.execute(
             """
             INSERT INTO events(
                 occurred_at, event_type, slot, confidence, detail, door_id,
-                entity_id, source, previous_state, new_state
+                entity_id, source, previous_state, new_state, credential_type
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_iso(), event_type, slot, confidence, detail, door_id,
                 entity_id, source, previous_state, new_state,
+                credential_type if credential_type in DOOR_CREDENTIAL_TYPES else None,
             ),
         )
         self.purge_events(commit=False)
@@ -2871,31 +3184,53 @@ class Registry:
 
     def events(self, limit=200):
         rows = self.connection.execute(
-            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM events WHERE occurred_at >= ? ORDER BY id DESC LIMIT ?",
+            (self.activity_cutoff(), limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def activity_cutoff(self, days=None):
+        return (datetime.now(timezone.utc) - timedelta(days=days or self.log_retention_days())).isoformat(
+            timespec="seconds"
+        )
+
+    def activity_summary(self):
+        # IDs change on append or expiry, even when the record count stays at the cap.
+        rows = self.connection.execute(
+            "SELECT event_type, MIN(id), MAX(id) FROM events WHERE occurred_at >= ? "
+            "GROUP BY event_type ORDER BY event_type", (self.activity_cutoff(),)
+        ).fetchall()
+        return {
+            "first": min((row[1] for row in rows), default=0),
+            "latest": max((row[2] for row in rows), default=0),
+            "types": [row[0] for row in rows],
+        }
 
     def log_retention_days(self):
         try:
             value = int(self.setting("log_retention_days") or 30)
         except (TypeError, ValueError):
             value = 30
-        return value if value in {1, 7, 14, 30, 90, 180, 365} else 30
+        return value if value in LOG_RETENTION_DAYS else 30
 
     def set_log_retention_days(self, days):
-        days = int(days)
-        if days not in {1, 7, 14, 30, 90, 180, 365}:
+        if type(days) is not int or days not in LOG_RETENTION_DAYS:
             raise ValueError("Unsupported log retention period")
-        self.set_setting("log_retention_days", str(days))
-        self.purge_events()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES ('log_retention_days', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(days),)
+            )
+            self.purge_events(commit=False)
 
     def purge_events(self, commit=True):
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.log_retention_days())).isoformat(
-            timespec="seconds"
-        )
-        self.connection.execute("DELETE FROM events WHERE occurred_at < ?", (cutoff,))
         self.connection.execute(
-            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 10000)"
+            "DELETE FROM events WHERE occurred_at < ?", (self.activity_cutoff(),)
+        )
+        # One primary-key range, including for registries with gaps in their IDs.
+        self.connection.execute(
+            "DELETE FROM events WHERE id <= "
+            "(SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?)", (LOG_CAPACITY,)
         )
         if commit:
             self.connection.commit()
@@ -3124,19 +3459,23 @@ class Registry:
         return self.public_firmware_operation(row) if row else None
 
     def firmware_operations(self, pending_only=False, limit=50):
-        where = (
-            "WHERE status NOT IN ("
-            "'completed', 'completed_verified', 'version_not_confirmed', "
-            "'device_did_not_reconnect', 'compile_failed', 'upload_failed', "
-            "'validation_failed', 'failed', 'cancelled')"
-            if pending_only else ""
-        )
+        placeholders = ",".join("?" for _ in FIRMWARE_TERMINAL_STATUSES)
+        where = f"WHERE status NOT IN ({placeholders})" if pending_only else ""
+        parameters = (*FIRMWARE_TERMINAL_STATUSES, limit) if pending_only else (limit,)
         rows = self.connection.execute(
             f"SELECT * FROM firmware_operations {where} "
             "ORDER BY created_at DESC LIMIT ?",
-            (limit,),
+            parameters,
         ).fetchall()
         return [self.public_firmware_operation(row) for row in rows]
+
+    def has_active_firmware_operation(self, configuration):
+        placeholders = ",".join("?" for _ in FIRMWARE_TERMINAL_STATUSES)
+        return self.connection.execute(
+            f"SELECT 1 FROM firmware_operations WHERE configuration = ? "
+            f"AND status NOT IN ({placeholders}) LIMIT 1",
+            (configuration, *FIRMWARE_TERMINAL_STATUSES),
+        ).fetchone() is not None
 
 
 class HomeAssistant:
@@ -3163,6 +3502,8 @@ class HomeAssistant:
         self.tag_refresh_task = None
         self.tag_scan_tasks = set()
         self.recent_door_commands = {}
+        self.door_movements = {}
+        self.dashboard_jobs = {}
 
     async def start(self):
         if not TOKEN:
@@ -3189,6 +3530,12 @@ class HomeAssistant:
             LOGGER.warning("Home Assistant is not available yet: %s", error)
 
     async def close(self):
+        dashboard_tasks = [job["task"] for job in self.dashboard_jobs.values() if not job["done"]]
+        for task in dashboard_tasks:
+            task.cancel()
+        if dashboard_tasks:
+            await asyncio.gather(*dashboard_tasks, return_exceptions=True)
+        self.dashboard_jobs.clear()
         if self.people_refresh_task:
             self.people_refresh_task.cancel()
             await asyncio.gather(
@@ -3284,18 +3631,19 @@ class HomeAssistant:
             or (profile.get("device_name") if isinstance(profile, Mapping) else "")
             or ""
         ).strip()
-        if device_name:
-            marker = normalized(device_name.replace("-", " "))
-            matching = []
-            for entity_id in candidates:
-                state = self.states.get(entity_id, {})
-                friendly = normalized(state.get("attributes", {}).get("friendly_name"))
-                object_id = normalized(entity_id.split(".", 1)[1].replace("_", " "))
-                if marker and (marker in object_id or marker in friendly):
-                    matching.append(entity_id)
-            if len(matching) == 1:
-                return matching[0]
-        return candidates[0] if len(candidates) == 1 else None
+        if not device_name:
+            return None
+        marker = normalized(device_name.replace("-", " ").replace("_", " "))
+        expected = {f"{marker} {normalized(label)}" for label in LABELS.get(key, ())}
+        matching = []
+        for entity_id in candidates:
+            state = self.states.get(entity_id, {})
+            friendly = normalized(state.get("attributes", {}).get("friendly_name"))
+            object_id = normalized(entity_id.split(".", 1)[1].replace("_", " "))
+            if object_id in expected or friendly in expected:
+                matching.append(entity_id)
+        # A single global candidate is not evidence that it belongs to this reader.
+        return matching[0] if len(matching) == 1 else None
 
     async def call_service(self, domain, service, payload):
         return await self.request("POST", f"/services/{domain}/{service}", payload)
@@ -3339,7 +3687,7 @@ class HomeAssistant:
             actions.remove("open")
         return actions
 
-    async def execute_door_action(self, door, action):
+    async def execute_door_action(self, door, action, *, credential_type=None):
         entity_id = door.get("entity_id") if door else None
         if not entity_id or entity_id not in self.states:
             raise RuntimeError("The configured door entity is unavailable")
@@ -3354,31 +3702,79 @@ class HomeAssistant:
             "unlock": {"open", "unlocked"},
             "lock": {"locked"},
         }.get(action, set())
+        command = None
         if expected_states:
-            self.recent_door_commands[entity_id] = {
+            # Register before awaiting HA: an MQTT state can precede the HTTP
+            # response. Never keep a credential identifier or name here.
+            command = {
                 "expected_states": expected_states,
                 "created_at": asyncio.get_running_loop().time(),
+                "door_id": door.get("id"),
+                "credential_type": credential_type,
             }
+            self.recent_door_commands[entity_id] = command
         try:
             await self.call_service(domain, action, {"entity_id": entity_id})
-        except Exception:
-            self.recent_door_commands.pop(entity_id, None)
+        except (Exception, asyncio.CancelledError):
+            # A late failure must not discard a newer request for this lock.
+            if self.recent_door_commands.get(entity_id) is command:
+                self.recent_door_commands.pop(entity_id, None)
             raise
 
-    def door_change_source(self, entity_id, new_state):
+    def lock_activity(self, entity_id, old_state, new_state):
+        """Return one observed motor transition and its matching command, if any."""
         now = asyncio.get_running_loop().time()
-        expired = [
-            pending_entity
-            for pending_entity, command in self.recent_door_commands.items()
-            if now - command["created_at"] > DOOR_COMMAND_CORRELATION_SECONDS
-        ]
-        for pending_entity in expired:
-            self.recent_door_commands.pop(pending_entity, None)
-        command = self.recent_door_commands.get(entity_id)
-        if command and new_state in command["expected_states"]:
-            self.recent_door_commands.pop(entity_id, None)
-            return "access_manager"
-        return "external"
+        pending = self.recent_door_commands
+        movements = self.door_movements
+        command = pending.get(entity_id)
+        if command and now - command["created_at"] > DOOR_COMMAND_CORRELATION_SECONDS:
+            pending.pop(entity_id)
+            command = None
+
+        # A restore or reconnection is not evidence that the lock moved.
+        missing = {"", "unknown", "unavailable"}
+        if old_state in missing or new_state in missing:
+            pending.pop(entity_id, None)
+            movements.pop(entity_id, None)
+            return None
+        if old_state == new_state:
+            return None
+
+        moving = {"opening", "unlocking", "locking"}
+        movement = movements.pop(entity_id, None)
+        if old_state not in moving or not movement or now - movement[1] > DOOR_MOVEMENT_SECONDS:
+            movement = (old_state, now)
+        if new_state in moving:
+            movements[entity_id] = movement
+            return None
+
+        # Nuki may unlatch an already unlocked door. Record the explicit
+        # "open" immediately, then ignore its open -> [unlocking] -> unlocked
+        # return. Do not consume a new command while the latch is settling.
+        origin = movement[0]
+        if origin == "open" and new_state == "unlocked":
+            if old_state == "locking" and command and command["created_at"] <= movement[1]:
+                pending.pop(entity_id)  # Aborted lock, not a latch settling.
+            return None
+
+        event_type = {
+            "locked": "door_lock_closed",
+            "unlocked": "door_lock_opened",
+            "open": "door_lock_opened",
+            "jammed": "door_lock_jammed",
+        }.get(new_state)
+        if not event_type:
+            pending.pop(entity_id, None)
+            return None
+        pending.pop(entity_id, None)
+        if command and new_state != "jammed" and new_state not in command["expected_states"]:
+            command = None
+        # Ignore a motor reversing back to its starting position, including
+        # open -> unlocking -> open chatter. A new latch cycle is distinct.
+        fresh_latch = new_state == "open" and (old_state == "opening" or command)
+        if origin == new_state and not fresh_latch:
+            return None
+        return event_type, command
 
     async def emit_door_action_event(
         self, door, action, source, event_id, reader=None, local_only=False,
@@ -3408,7 +3804,10 @@ class HomeAssistant:
             detail = f"{door['name']} · {payload['action']}"
             if reader:
                 detail += f" · {reader['name']}"
-            self.registry.add_event(event_type, detail=detail)
+            self.registry.add_event(
+                event_type, detail=detail, door_id=payload["door_id"],
+                entity_id=payload["door_entity_id"], source="access_manager",
+            )
         except Exception as error:
             payload["action_error"] = str(error)[:240]
             event_type = (
@@ -3418,7 +3817,10 @@ class HomeAssistant:
             detail = f"{door_name} · {payload['action']} · {error}"
             if reader:
                 detail += f" · {reader['name']}"
-            self.registry.add_event(event_type, detail=detail)
+            self.registry.add_event(
+                event_type, detail=detail, door_id=payload["door_id"],
+                entity_id=payload["door_entity_id"], source="access_manager",
+            )
             LOGGER.error(
                 "Door action failed: source=%s door=%s reader=%s action=%s error=%s",
                 source, payload["door_id"], reader_id, payload["action"], error,
@@ -3435,6 +3837,10 @@ class HomeAssistant:
         return await self.request("POST", f"/events/{event_type}", payload)
 
     async def websocket_command(self, command):
+        async with asyncio.timeout(20):
+            return await self._websocket_command_once(command)
+
+    async def _websocket_command_once(self, command):
         async with self.session.ws_connect(HA_WS, heartbeat=30) as socket:
             message = await socket.receive_json()
             if message.get("type") != "auth_required":
@@ -3453,19 +3859,33 @@ class HomeAssistant:
                     raise RuntimeError(error)
                 return message.get("result")
 
-    async def supervisor_api(self, method, endpoint, data=None):
-        """Call Supervisor through Home Assistant's supported WebSocket proxy."""
-        result = await self.websocket_command(
-            {
-                "type": "supervisor/api",
-                "method": str(method).upper(),
-                "endpoint": str(endpoint),
-                **({"data": data} if data is not None else {}),
-            }
+    async def ingress_user_is_admin(self, user_id):
+        """Resolve current HA privileges; do not retain grants after revocation."""
+        users = await asyncio.wait_for(
+            self.websocket_command({"type": "config/auth/list"}), timeout=10
         )
-        if isinstance(result, Mapping) and result.get("result") not in {None, "ok"}:
-            raise DeviceBuilderError("Supervisor rejected the Device Builder request", "supervisor_error")
-        return result
+        if not isinstance(users, list):
+            raise RuntimeError("Invalid Home Assistant authorization response")
+        matches = [
+            user for user in users
+            if isinstance(user, dict) and user.get("id") == user_id
+        ]
+        if len(matches) != 1:
+            return False
+        user = matches[0]
+        groups = user.get("group_ids")
+        return (
+            user.get("is_active") is True
+            and user.get("system_generated") is False
+            and (
+                user.get("is_owner") is True
+                or (isinstance(groups, list) and "system-admin" in groups)
+            )
+        )
+
+    async def supervisor_api(self, method, endpoint, data=None):
+        """Never send frontend-only Supervisor commands through the app proxy."""
+        raise DeviceBuilderError("Supervisor requests require the browser administrator session", "session_required")
 
     def ha_people(self):
         people = []
@@ -3475,6 +3895,7 @@ class HomeAssistant:
             people.append(
                 {
                     "entity_id": entity_id,
+                    "ha_person_id": state.get("attributes", {}).get("id"),
                     "name": state.get("attributes", {}).get("friendly_name")
                     or entity_id.split(".", 1)[1],
                     "state": state.get("state"),
@@ -3574,16 +3995,39 @@ class HomeAssistant:
         self.people_api_ready = True
         return self.people_storage
 
+    def person_entity_id(self, person_id):
+        """Resolve the HA Person's stable ID without constructing an entity ID."""
+        matches = [
+            entity_id for entity_id, state in self.states.items()
+            if entity_id.startswith("person.")
+            and str(state.get("attributes", {}).get("id") or "") == str(person_id)
+        ]
+        return matches[0] if person_id and len(matches) == 1 else None
+
+    def person_storage_id(self, entity_id):
+        matches = [
+            item["ha_person_id"] for item in self.storage_people()
+            if item["entity_id"] == entity_id
+        ]
+        if len(matches) != 1:
+            raise RuntimeError("The Home Assistant Person identity cannot be verified")
+        return matches[0]
+
     def storage_people(self):
         result = []
+        id_counts = {}
         for item in self.people_storage:
-            person_id = str(item.get("id", "")).strip()
-            if not person_id:
+            person_id = str(item.get("id") or "").strip()
+            id_counts[person_id] = id_counts.get(person_id, 0) + 1
+        for item in self.people_storage:
+            person_id = str(item.get("id") or "").strip()
+            entity_id = self.person_entity_id(person_id)
+            if not entity_id or id_counts[person_id] != 1:
                 continue
-            entity_id = f"person.{person_id}"
             state = self.states.get(entity_id, {})
             result.append({
                 "entity_id": entity_id,
+                "ha_person_id": person_id,
                 "name": str(
                     item.get("name")
                     or state.get("attributes", {}).get("friendly_name")
@@ -3632,6 +4076,7 @@ class HomeAssistant:
             and self.people_storage_refreshed_at
             and now - self.people_storage_refreshed_at < max_age
         ):
+            self.registry.reconcile_ha_people(self.storage_people(), True)
             return True
         if self.people_refresh_task:
             return await asyncio.shield(self.people_refresh_task)
@@ -3650,25 +4095,23 @@ class HomeAssistant:
         user_id = str(user_id or "").strip()
         if not user_id:
             return None
-        now = asyncio.get_running_loop().time()
-        item = next(
-            (candidate for candidate in self.people_storage if candidate.get("user_id") == user_id),
-            None,
-        )
-        refresh_after = 60
-        if now - self.people_storage_refreshed_at >= refresh_after:
-            await self.refresh_people_storage_safely()
-            item = next(
-                (candidate for candidate in self.people_storage if candidate.get("user_id") == user_id),
-                None,
-            )
-        if not item or not item.get("id"):
+        if not await self.ensure_people_storage_fresh():
             return None
-        entity_id = f"person.{item['id']}"
+        matches = [
+            candidate for candidate in self.people_storage
+            if candidate.get("user_id") == user_id
+        ]
+        if len(matches) != 1 or not matches[0].get("id"):
+            return None
+        stable_id = str(matches[0]["id"])
+        entity_id = self.person_entity_id(stable_id)
+        if not entity_id:
+            return None
         person = next(
             (
                 person for person in self.registry.people()
-                if person.get("ha_person_entity_id") == entity_id
+                if person.get("ha_person_id") == stable_id
+                and person.get("ha_person_entity_id") == entity_id
             ),
             None,
         )
@@ -3786,11 +4229,15 @@ class HomeAssistant:
         if not person_id:
             raise RuntimeError("Home Assistant did not return the Person ID")
         await self.refresh_states()
-        await self.refresh_people_storage_safely()
-        return f"person.{person_id}"
+        if not await self.refresh_people_storage_safely():
+            raise RuntimeError("Person created, but its Home Assistant identity cannot be verified")
+        entity_id = self.person_entity_id(person_id)
+        if not entity_id:
+            raise RuntimeError("Person created, but its Home Assistant entity is not available yet")
+        return entity_id
 
     async def update_ha_person(self, entity_id, name):
-        person_id = str(entity_id).split(".", 1)[-1]
+        person_id = self.person_storage_id(entity_id)
         result = await self.websocket_command({"type": "person/list"})
         items = result.get("storage", []) if isinstance(result, dict) else []
         item = next((candidate for candidate in items if candidate.get("id") == person_id), None)
@@ -3850,16 +4297,22 @@ class HomeAssistant:
         payload["action_error"] = None
         if authorized and door:
             try:
-                await self.execute_door_action(door, resolved_action)
+                await self.execute_door_action(
+                    door, resolved_action, credential_type=credential_type
+                )
                 payload["action_executed"] = True
                 self.registry.add_event(
                     "door_action_executed",
+                    door_id=door["id"], entity_id=door["entity_id"],
+                    source="access_manager", credential_type=credential_type,
                     detail=f"{door['name']} · {resolved_action}",
                 )
             except Exception as error:
                 payload["action_error"] = str(error)[:240]
                 self.registry.add_event(
                     "door_action_failed",
+                    door_id=door["id"], entity_id=door["entity_id"],
+                    source="access_manager", credential_type=credential_type,
                     detail=f"{door['name']} · {resolved_action} · {error}",
                 )
                 LOGGER.error(
@@ -3891,8 +4344,15 @@ class HomeAssistant:
             if required:
                 raise RuntimeError("Fingerprint reader not found")
             return None
-        if reader.get("config", {}).get("legacy_autodiscovery"):
-            entity_id = self.entities.get(key)
+        config = dict(reader.get("config", {}))
+        if config.get("legacy_autodiscovery"):
+            profile = config.get("firmware_profile") or {}
+            profile = profile if isinstance(profile, Mapping) else {}
+            if not config.get("device_name") and not profile.get("device_name"):
+                config["device_name"] = reader_id
+            entity_id = self.optional_reader_entity(config, key)
+        elif key in {"firmware_version", "display_language"}:
+            entity_id = self.optional_reader_entity(config, key)
         else:
             config_key = {
                 "slot": "slot_entity",
@@ -4081,6 +4541,10 @@ class HomeAssistant:
     async def websocket_loop(self):
         while True:
             try:
+                # The state stream has a gap. Do not assign a later manual
+                # change to a command from a previous connection.
+                self.recent_door_commands.clear()
+                self.door_movements.clear()
                 await self.refresh_states()
                 await self.replay_current_events()
                 await self.sync_all_names()
@@ -4112,9 +4576,11 @@ class HomeAssistant:
                         entity_id = data.get("entity_id")
                         old_state = data.get("old_state")
                         state = data.get("new_state")
-                        if not entity_id or not state:
+                        if not entity_id:
                             continue
-                        self.states[entity_id] = state
+                        self.update_cached_state(entity_id, state)
+                        if state is None:
+                            continue
                         if entity_id not in self.entities.values():
                             self.resolve_entities()
                         for reader in self.registry.readers():
@@ -4142,6 +4608,17 @@ class HomeAssistant:
                 self.connected = False
                 LOGGER.warning("Home Assistant connection interrupted: %s", error)
                 await asyncio.sleep(5)
+
+    def update_cached_state(self, entity_id, state):
+        if state is None:
+            self.recent_door_commands.pop(entity_id, None)
+            self.door_movements.pop(entity_id, None)
+            self.states.pop(entity_id, None)
+            self.resolve_entities()
+        else:
+            self.states[entity_id] = state
+        if entity_id.startswith("person.") and self.people_api_ready:
+            self.registry.reconcile_ha_people(self.storage_people(), True)
 
     @staticmethod
     def parse_event(raw):
@@ -4203,20 +4680,23 @@ class HomeAssistant:
                 authorized = bool(
                     person and person.get("status") == "active"
                 )
-                self.registry.add_event(
-                    "access_granted" if authorized else "access_denied",
-                    slot, confidence, detail,
+                self.registry.add_reader_event(
+                    reader, "access_granted" if authorized else "access_denied",
+                    "fingerprint", detail, slot, confidence,
                 )
                 await self.emit_credential_event(
                     reader_id, person, "fingerprint", slot, event["action"],
                     event["sequence"], authorized=authorized,
                 )
             else:
-                self.registry.add_event(
-                    "access_denied", slot, confidence, detail
+                self.registry.add_reader_event(
+                    reader, "access_denied", "fingerprint", detail, slot, confidence
                 )
         elif kind in {"unmatched", "invalid", "misplaced"}:
-            self.registry.add_event(f"scan_{kind}", slot, confidence)
+            self.registry.add_reader_event(
+                self.registry.reader(reader_id), f"scan_{kind}", "fingerprint",
+                slot=slot, confidence=confidence,
+            )
 
     async def process_management_event(self, raw, reader_id="display1"):
         setting_key = f"last_management_event:{reader_id}"
@@ -4298,7 +4778,6 @@ class FingerprintAdmin:
         self.firmware_tasks = set()
         self.firmware_update_locks = {}
         self.firmware_original_configs = {}
-        self.local_device_builder_transport = None
     async def handle_mobile_tag_scan(self, event):
         data = event.get("data", {}) if isinstance(event, dict) else {}
         context = event.get("context", {}) if isinstance(event, dict) else {}
@@ -4360,7 +4839,9 @@ class FingerprintAdmin:
             else:
                 self.recent_mobile_tag_scans[scan_key] = now
                 try:
-                    await self.ha.execute_door_action(door, payload["action"])
+                    await self.ha.execute_door_action(
+                        door, payload["action"], credential_type="mobile_nfc"
+                    )
                     payload["action_executed"] = True
                 except Exception as error:
                     payload["action_error"] = str(error)[:240]
@@ -4377,7 +4858,7 @@ class FingerprintAdmin:
             detail=f"{mapping['name']} · {person['name'] if person else 'Unknown user'} · {reason}",
             door_id=mapping["door_id"],
             entity_id=door.get("entity_id") if door else None,
-            source="home_assistant_mobile_app",
+            source="home_assistant_mobile_app", credential_type="mobile_nfc",
         )
         await self.ha.fire_event("access_manager_credential", payload)
         if payload["action_executed"] and payload["action"] in DISPLAY_OPENING_ACTIONS:
@@ -4399,11 +4880,7 @@ class FingerprintAdmin:
             self.firmware_tasks.add(task)
             task.add_done_callback(self.firmware_tasks.discard)
         for operation in self.registry.firmware_operations(pending_only=True):
-            task = asyncio.create_task(
-                self.follow_device_builder_operation(operation["id"])
-            )
-            self.firmware_tasks.add(task)
-            task.add_done_callback(self.firmware_tasks.discard)
+            self.start_firmware_follow(operation["id"])
 
     async def cleanup(self, _app):
         tasks = [task for task in (self.websocket_task, self.deletion_task) if task]
@@ -4513,49 +4990,37 @@ class FingerprintAdmin:
             return
         new_value = str((state or {}).get("state", "")).strip().lower()
         old_value = str((old_state or {}).get("state", "")).strip().lower()
-        source = self.ha.door_change_source(entity_id, new_value)
-        if not old_value or old_value in {"unknown", "unavailable"}:
-            return
-        for door in doors:
-            event_type = None
-            if (
-                entity_id == door.get("entity_id")
-                and str(entity_id).startswith("lock.")
-                and new_value in {"open", "unlocked"}
-                and old_value not in {"open", "unlocked"}
-            ):
-                event_type = "door_lock_opened"
-            elif (
-                entity_id == door.get("entity_id")
-                and str(entity_id).startswith("lock.")
-                and new_value == "locked"
-                and old_value != "locked"
-            ):
-                event_type = "door_lock_closed"
-            elif (
-                entity_id == door.get("door_sensor_entity")
-                and old_value == "off"
-                and new_value == "on"
-            ):
-                event_type = "door_physically_opened"
-            elif (
-                entity_id == door.get("door_sensor_entity")
-                and old_value == "on"
-                and new_value == "off"
-            ):
-                event_type = "door_physically_closed"
+        if str(entity_id).startswith("lock."):
+            change = self.ha.lock_activity(entity_id, old_value, new_value)
+            if not change:
+                return
+            event_type, command = change
+        else:
+            # A contact reports physical movement independently of a motor
+            # command, even when both arrive within the correlation window.
+            command = None
+            event_type = {
+                ("off", "on"): "door_physically_opened",
+                ("on", "off"): "door_physically_closed",
+            }.get((old_value, new_value))
             if not event_type:
+                return
+
+        field = "entity_id" if entity_id.startswith("lock.") else "door_sensor_entity"
+        for door in doors:
+            if door.get(field) != entity_id:
                 continue
+            linked = command and command["door_id"] == door["id"]
+            source = "access_manager" if linked else "external"
             self.registry.add_event(
                 event_type,
-                detail=(
-                    f"{door['name']} · {source} · {old_value} → {new_value}"
-                ),
+                detail=f"{door['name']} · {source} · {old_value} → {new_value}",
                 door_id=door["id"],
                 entity_id=entity_id,
                 source=source,
                 previous_state=old_value,
                 new_state=new_value,
+                credential_type=command["credential_type"] if linked else None,
             )
 
     def record_learned_keypad_action(self, reader, raw_action, learning):
@@ -4731,8 +5196,8 @@ class FingerprintAdmin:
             reader["id"], code, keypad_action
         )
         if not credential:
-            self.registry.add_event(
-                "keypad_denied", detail=f"{reader['name']} · {action_name}"
+            self.registry.add_reader_event(
+                reader, "keypad_denied", "keypad", detail=f"{reader['name']} · {action_name}"
             )
             await self.ha.emit_credential_event(
                 reader["id"], None, "keypad", "unknown", action_name,
@@ -4744,8 +5209,8 @@ class FingerprintAdmin:
         if not shared and not person:
             return
         if person and person.get("status") != "active":
-            self.registry.add_event(
-                "keypad_denied",
+            self.registry.add_reader_event(
+                reader, "keypad_denied", "keypad",
                 detail=f"{reader['name']} · {action_name}",
             )
             await self.ha.emit_credential_event(
@@ -4758,12 +5223,13 @@ class FingerprintAdmin:
         # action button does now.
         credential_action = action_name
         owner_label = credential["label"] if shared else person["name"]
-        self.registry.add_event(
-            "access_granted",
+        credential_type = "shared_keypad" if shared else "keypad"
+        self.registry.add_reader_event(
+            reader, "access_granted", credential_type,
             detail=f"{owner_label} · {reader['name']} · {credential_action}",
         )
         await self.ha.emit_credential_event(
-            reader["id"], person, "shared_keypad" if shared else "keypad",
+            reader["id"], person, credential_type,
             credential["id"], credential_action, transaction, authorized=True,
             credential_label=owner_label if shared else None,
         )
@@ -4855,8 +5321,98 @@ class FingerprintAdmin:
 
     @staticmethod
     def require_admin_request(request):
+        # Same-origin request marker only. Authentication is enforced centrally
+        # by ingress_authentication, including on read-only and static routes.
         if request.headers.get("X-Fingerprint-Admin") != "1":
             raise web.HTTPForbidden(text="Unauthorized request")
+
+    @web.middleware
+    async def ingress_authentication(self, request, handler):
+        if not request_from_ingress(request):
+            raise web.HTTPForbidden(text="Open Access Manager through Home Assistant Ingress")
+        identities = request.headers.getall("X-Remote-User-Id", [])
+        if len(identities) != 1 or not identities[0].strip():
+            raise web.HTTPForbidden(text="Home Assistant user identity is required")
+        try:
+            is_admin = await self.ha.ingress_user_is_admin(identities[0].strip())
+        except Exception:
+            # Fail closed without disclosing credentials or upstream error text.
+            raise web.HTTPServiceUnavailable(
+                text="Home Assistant authorization is unavailable; try again later"
+            ) from None
+        if not is_admin:
+            raise web.HTTPForbidden(
+                text="Home Assistant administrator access is required",
+                headers={"X-Access-Manager-Session": "denied", "Cache-Control": "no-store"},
+            )
+        for field in ("person_id", "slot", "credential_id"):
+            if field in request.match_info:
+                value = request.match_info[field]
+                if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) <= 2**63 - 1:
+                    raise web.HTTPBadRequest(text=f"Invalid {field.replace('_', ' ')}")
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            self.require_admin_request(request)
+            if request.can_read_body:
+                try:
+                    payload = await request.json()
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    raise web.HTTPBadRequest(text="Send a valid JSON object") from None
+                if not isinstance(payload, dict):
+                    raise web.HTTPBadRequest(text="Send a JSON object, not a list or scalar")
+                for field in ("enabled", "install", "confirm_overwrite", "acknowledge"):
+                    if field in payload and not isinstance(payload[field], bool):
+                        raise web.HTTPBadRequest(text=f"{field} must be a JSON boolean")
+                if isinstance(payload.get("person_id"), bool):
+                    raise web.HTTPBadRequest(text="Invalid person ID")
+        response = await handler(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @web.middleware
+    async def device_builder_ingress_context(self, request, handler):
+        # ingress_authentication has already checked the TCP peer and the
+        # current human admin. These headers are capabilities, not identity.
+        fields = [request.headers.getall(name, []) for name in (
+            "X-Device-Builder-Addon", "X-Device-Builder-Session", "X-Device-Builder-User",
+            "X-Device-Builder-Info",
+        )]
+        context = None
+        metadata = None
+        if any(fields):
+            if any(len(values) != 1 for values in fields):
+                raise web.HTTPBadRequest(text="Invalid ESPHome session headers")
+            slug, session, user, encoded_info = (values[0] for values in fields)
+            if (not re.fullmatch(r"[a-z0-9_-]{1,128}", slug)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{8,512}", session)
+                    or user != request.headers.get("X-Remote-User-Id")):
+                raise web.HTTPForbidden(text="ESPHome session does not match the Home Assistant user")
+            if not (request.path.startswith("/api/esphome/") or re.fullmatch(
+                    r"/api/readers/[^/]+/firmware/(prepare|apply|update)", request.path)):
+                raise web.HTTPBadRequest(text="ESPHome session headers are not accepted on this route")
+            context = (user, slug, session)
+            try:
+                if len(encoded_info) > 4096:
+                    raise ValueError
+                metadata = json.loads(encoded_info)
+                if not isinstance(metadata, dict) or set(metadata) != {
+                    "slug", "name", "repository", "state", "ingress", "ingress_token", "version", "stage",
+                }:
+                    raise ValueError
+                if metadata["slug"] != slug or metadata["ingress"] is not True:
+                    raise ValueError
+                if any(not isinstance(value, str) or len(value)>512 for key,value in metadata.items() if key!="ingress"):
+                    raise ValueError
+                if not re.fullmatch(r"[A-Za-z0-9_-]{8,512}", metadata["ingress_token"]):
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise web.HTTPBadRequest(text="Invalid ESPHome app metadata") from None
+        receipt = DEVICE_BUILDER_INGRESS.set(context)
+        info_receipt = DEVICE_BUILDER_METADATA.set(metadata)
+        try:
+            return await handler(request)
+        finally:
+            DEVICE_BUILDER_INGRESS.reset(receipt)
+            DEVICE_BUILDER_METADATA.reset(info_receipt)
 
     async def index(self, _request):
         # Build a fresh response instead of FileResponse so ingress/WebViews
@@ -4887,7 +5443,7 @@ class FingerprintAdmin:
         response.headers["Pragma"] = "no-cache"
         return response
 
-    async def state(self, _request):
+    async def state(self, request):
         await self.ha.ensure_people_storage_fresh()
         self.ha.schedule_tags_refresh()
         reader = {}
@@ -4900,7 +5456,7 @@ class FingerprintAdmin:
             "device_status",
             "management_event",
         ):
-            entity_id = self.ha.entities.get(key)
+            entity_id = self.ha.reader_entity("display1", key, required=False)
             state = self.ha.states.get(entity_id, {}) if entity_id else {}
             reader[key] = {
                 "entity_id": entity_id,
@@ -4939,17 +5495,15 @@ class FingerprintAdmin:
                     "available" if access_reader["available"] else "unavailable"
                 )
                 config = access_reader.get("config", {})
-                legacy = bool(config.get("legacy_autodiscovery"))
-                display_entity = config.get("display_event_entity") or (
-                    self.ha.entities.get("display_event") if legacy else None
+                display_entity = self.ha.reader_entity(
+                    access_reader["id"], "display_event", required=False
                 )
                 access_reader["hardware_profile"] = config.get(
                     "hardware_profile",
                     "display" if display_entity else "reader_only",
                 )
-                language_id = (
-                    self.ha.entities.get("display_language") if legacy
-                    else self.ha.optional_reader_entity(config, "display_language")
+                language_id = self.ha.reader_entity(
+                    access_reader["id"], "display_language", required=False
                 )
                 if language_id and not config.get("display_language_entity"):
                     config["display_language_entity"] = language_id
@@ -4959,9 +5513,8 @@ class FingerprintAdmin:
                     if language_state.get("state") not in {None, "unknown", "unavailable"}
                     else None
                 )
-                version_id = (
-                    self.ha.entities.get("firmware_version") if legacy
-                    else self.ha.optional_reader_entity(config, "firmware_version")
+                version_id = self.ha.reader_entity(
+                    access_reader["id"], "firmware_version", required=False
                 )
                 if version_id and not config.get("firmware_version_entity"):
                     config["firmware_version_entity"] = version_id
@@ -5039,16 +5592,13 @@ class FingerprintAdmin:
                 "privacy_mode": self.registry.privacy_mode(),
                 "connected": self.ha.connected,
                 "reader_online": self.ha.device_online("display1"),
-                "ready": all(
-                    key in self.ha.entities
-                    for key in ("slot", "enroll", "cancel", "delete", "name_registry")
-                ),
+                "ready": self.ha.reader_ready("display1"),
                 "missing": [
                     key for key in (
                         "slot", "enroll", "cancel", "delete", "name_registry",
                         "access_event", "management_event"
                     )
-                    if key not in self.ha.entities
+                    if not self.ha.reader_entity("display1", key, required=False)
                 ],
                 "reader": reader,
                 "users": users,
@@ -5083,9 +5633,11 @@ class FingerprintAdmin:
                 "last_keypad_actions": self.last_keypad_actions,
                 "access_event_type": "access_manager_credential",
                 "finger_labels": FINGER_LABELS,
-                "events": self.registry.events(),
+                **({"activity": self.registry.activity_summary()}
+                   if request is not None and request.query.get("events") == "summary"
+                   else {"events": self.registry.events()}),
                 "log_retention_days": self.registry.log_retention_days(),
-                "log_retention_options": [1, 7, 14, 30, 90, 180, 365],
+                "log_retention_options": LOG_RETENTION_DAYS,
                 "management_message": self.ha.management_message,
             }
         )
@@ -5117,6 +5669,7 @@ class FingerprintAdmin:
             not person
             or person.get("status") != "active"
             or not person.get("ha_person_entity_id")
+            or person.get("ha_link_status") != "linked"
         ):
             raise web.HTTPConflict(
                 text="Create or link the user to a Home Assistant Person first"
@@ -5165,6 +5718,7 @@ class FingerprintAdmin:
             not person
             or person.get("status") != "active"
             or not person.get("ha_person_entity_id")
+            or person.get("ha_link_status") != "linked"
         ):
             raise web.HTTPConflict(
                 text="Create or link the user to a Home Assistant Person first"
@@ -5268,9 +5822,9 @@ class FingerprintAdmin:
             except RuntimeError as error:
                 raise web.HTTPBadGateway(text=str(error))
         try:
-            person_id = self.registry.create_person(name)
-            self.registry.link_ha_person(person_id, ha_entity_id)
-        except ValueError as error:
+            stable_id = self.ha.person_storage_id(ha_entity_id)
+            person_id = self.registry.create_linked_person(name, ha_entity_id, stable_id)
+        except (ValueError, RuntimeError) as error:
             raise web.HTTPConflict(text=str(error))
         self.registry.add_event("person_created", detail=name)
         return web.json_response({"ok": True, "person_id": person_id, "name": name})
@@ -5287,7 +5841,9 @@ class FingerprintAdmin:
             raise web.HTTPConflict(text="This identity is already linked to Home Assistant")
         try:
             entity_id = await self.ha.create_ha_person(person["name"])
-            self.registry.link_ha_person(person_id, entity_id)
+            self.registry.link_ha_person(
+                person_id, entity_id, self.ha.person_storage_id(entity_id)
+            )
         except (ValueError, RuntimeError) as error:
             raise web.HTTPBadGateway(text=str(error))
         self.registry.add_event(
@@ -5334,8 +5890,10 @@ class FingerprintAdmin:
         if entity_id not in available:
             raise web.HTTPBadRequest(text="Home Assistant Person does not exist")
         try:
-            result = self.registry.link_ha_person(person_id, entity_id)
-        except ValueError as error:
+            result = self.registry.link_ha_person(
+                person_id, entity_id, self.ha.person_storage_id(entity_id)
+            )
+        except (ValueError, RuntimeError) as error:
             raise web.HTTPConflict(text=str(error))
         person = self.registry.person(person_id)
         event_type = (
@@ -5444,6 +6002,8 @@ class FingerprintAdmin:
             raise web.HTTPNotFound(text="Person not found")
         if person.get("status") != "active":
             raise web.HTTPConflict(text="Identity is not active")
+        if not person.get("ha_person_entity_id") or person.get("ha_link_status") != "linked":
+            raise web.HTTPConflict(text="Link the user to a confirmed Home Assistant Person first")
         if not reader or reader["reader_type"] != "keypad" or not reader["enabled"]:
             raise web.HTTPBadRequest(text="Select an enabled keypad")
         self.capture_sessions[reader_id] = {
@@ -5489,6 +6049,8 @@ class FingerprintAdmin:
         reader = self.registry.reader(reader_id)
         if not person:
             raise web.HTTPNotFound(text="Person not found")
+        if not person.get("ha_person_entity_id") or person.get("ha_link_status") != "linked":
+            raise web.HTTPConflict(text="Link the user to a confirmed Home Assistant Person first")
         if not reader or reader["reader_type"] != "keypad" or not reader["enabled"]:
             raise web.HTTPBadRequest(text="Select an enabled keypad")
         try:
@@ -5831,6 +6393,11 @@ class FingerprintAdmin:
                 configuration = f"{name}.yaml"
             if not configuration:
                 continue
+            runtime = item.get("runtime_state")
+            runtime = runtime if isinstance(runtime, Mapping) else {}
+            state = runtime.get("state") or item.get("state") or item.get("status") or ""
+            if not isinstance(state, (str, int, bool)):
+                state = ""
             public.append(
                 {
                     "configuration": configuration,
@@ -5839,7 +6406,7 @@ class FingerprintAdmin:
                         item.get("friendly_name") or item.get("comment") or ""
                     ).strip()[:80],
                     "address": str(item.get("address") or "").strip()[:120],
-                    "state": str(item.get("state") or item.get("status") or "").strip()[:40],
+                    "state": str(state).strip()[:40],
                 }
             )
         return sorted(public, key=lambda item: item["configuration"].lower())
@@ -5856,13 +6423,13 @@ class FingerprintAdmin:
                 connection["base_url"], connection.get("token", ""),
             )
         transport = HomeAssistantIngressTransport(self.ha)
-        self.local_device_builder_transport = transport
         return DeviceBuilderProtocol(transport)
 
     def public_device_builder_connection(self):
         connection = self.registry.esphome_connection()
-        if connection.get("mode") == "local_ingress" and self.local_device_builder_transport:
-            connection.update(self.local_device_builder_transport.status)
+        status = getattr(self.ha, "local_device_builder_status", {})
+        if connection.get("mode") == "local_ingress" and status:
+            connection.update(status)
             connection["configured"] = True
             connection["token_configured"] = False
         return connection
@@ -5881,7 +6448,8 @@ class FingerprintAdmin:
         except DeviceBuilderError as error:
             if self.registry.esphome_connection().get("mode") == "external":
                 self.registry.mark_esphome_connection_error(error)
-            LOGGER.warning("Device Builder refresh failed: %s", error.code)
+            log = LOGGER.debug if error.code == "session_required" else LOGGER.warning
+            log("Device Builder refresh failed: %s", error.code)
 
     @staticmethod
     def device_builder_response(error):
@@ -5948,7 +6516,6 @@ class FingerprintAdmin:
                 server_info, result, preferences = await client.test_connection()
                 devices = self.public_esphome_devices(result)
                 connection = self.registry.set_esphome_connection_mode("local_ingress")
-                self.local_device_builder_transport = client.transport
             elif mode == "external":
                 base_url = validate_esphome_base_url(payload.get("base_url"))
                 token = saved.get("token", "") if payload.get("preserve_token") else str(payload.get("token") or "").strip()
@@ -5982,22 +6549,9 @@ class FingerprintAdmin:
 
     async def start_local_device_builder(self, request):
         self.require_admin_request(request)
-        transport = HomeAssistantIngressTransport(self.ha)
-        try:
-            addon = await transport._discover()
-        except DeviceBuilderError as error:
-            if error.code != "stopped":
-                return self.device_builder_response(error)
-            addon = {"slug": transport.status.get("addon")}
-        slug = str(addon.get("slug") or "")
-        if not slug:
-            return self.device_builder_response(DeviceBuilderError("ESPHome Device Builder was not found", "not_installed"))
-        try:
-            await self.ha.supervisor_api("POST", f"/addons/{slug}/start", {})
-        except (DeviceBuilderError, RuntimeError) as error:
-            return self.device_builder_response(DeviceBuilderError("Could not start ESPHome Device Builder", "supervisor_error"))
-        self.local_device_builder_transport = None
-        return web.json_response({"ok": True, "status": "starting"})
+        return self.device_builder_response(DeviceBuilderError(
+            "Start ESPHome using the Home Assistant browser administrator session", "session_required",
+        ))
 
     async def list_esphome_devices(self, request):
         self.require_admin_request(request)
@@ -6006,7 +6560,8 @@ class FingerprintAdmin:
         except DeviceBuilderError as error:
             self.registry.mark_esphome_connection_error(error)
             return self.device_builder_response(error)
-        return web.json_response({"ok": True, "devices": devices})
+        return web.json_response({"ok": True, "devices": devices,
+                                  "connection": self.public_device_builder_connection()})
 
     async def esphome_preview_data(self, payload):
         yaml = esphome_reader_config(payload)
@@ -6045,6 +6600,7 @@ class FingerprintAdmin:
                 f"{target['name']}"
             )
         version_history_enabled = None
+        config_sha256 = None
         if target and not collision:
             preferences = await client.command("config/get_preferences")
             if isinstance(preferences, dict):
@@ -6061,9 +6617,14 @@ class FingerprintAdmin:
                     "Enable Device Builder version history before overwriting "
                     "an existing configuration"
                 )
+            else:
+                # Bind confirmation to the file as it was at preview time.
+                content = await self.read_builder_yaml(client, configuration)
+                config_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         return {
             "yaml": yaml,
             "configuration": configuration,
+            "config_sha256": config_sha256,
             "exists": bool(target),
             "existing_device": target,
             "collision": collision,
@@ -6144,10 +6705,17 @@ class FingerprintAdmin:
         payload = await request.json()
         try:
             yaml = esphome_reader_config(payload)
+            save_profile = payload.get("save_profile", False)
+            if not isinstance(save_profile, bool):
+                raise ValueError("save_profile must be a boolean")
+            if save_profile and not str(payload.get("reader_id") or "").strip():
+                raise ValueError("Select a valid fingerprint reader")
+            secret_keys = esphome_secret_keys(payload)
+            firmware_profile = (
+                self.save_esphome_firmware_profile(payload) if save_profile else None
+            )
         except (AttributeError, TypeError, ValueError) as error:
             raise web.HTTPBadRequest(text=str(error))
-        secret_keys = esphome_secret_keys(payload)
-        firmware_profile = self.save_esphome_firmware_profile(payload)
         return web.json_response(
             {
                 "yaml": yaml,
@@ -6160,16 +6728,42 @@ class FingerprintAdmin:
 
     @staticmethod
     def remote_job_id(result):
-        if isinstance(result, (str, int)):
-            return str(result)
         if isinstance(result, dict):
-            for key in ("job_id", "id"):
-                if result.get(key) is not None:
-                    return str(result[key])
-        raise DeviceBuilderError("Device Builder did not return a firmware job ID")
+            result = result.get("job_id") if result.get("job_id") is not None else result.get("id")
+        if type(result) in (str, int) and re.fullmatch(r"\S{1,1024}", str(result)):
+            return str(result)
+        raise DeviceBuilderError("Device Builder did not return a firmware job ID", "invalid_job")
+
+    @staticmethod
+    def builder_success(result):
+        if not isinstance(result, Mapping):
+            return False
+        code = result.get("exit_code", 0)
+        return (
+            result.get("success") is True
+            and type(code) is int and code == 0
+            and str(result.get("status", "")).lower() not in {"failed", "error", "cancelled"}
+        )
+
+    @classmethod
+    def check_firmware_result(cls, result):
+        if isinstance(result, Mapping) and result.get("queued_update_armed") is True:
+            return "deferred"
+        if cls.builder_success(result):
+            return "completed"
+        if isinstance(result, Mapping) and (
+            result.get("success") is False
+            or str(result.get("status", "")).lower() in {"failed", "error", "cancelled"}
+        ):
+            raise DeviceBuilderError("Device Builder firmware job failed", "job_failed")
+        raise DeviceBuilderError(
+            "Could not confirm the job result. Check Device Builder before retrying.", "invalid_job"
+        )
 
     async def follow_device_builder_operation(self, operation_id):
         operation = self.registry.firmware_operation(operation_id)
+        if operation and operation["status"] in FIRMWARE_TERMINAL_STATUSES:
+            return
         if not operation or not operation.get("remote_job_id"):
             if operation:
                 self.registry.update_firmware_operation(
@@ -6180,10 +6774,15 @@ class FingerprintAdmin:
             return
         logs = list(operation.get("logs") or [])
         rollback = getattr(self, "firmware_original_configs", {}).get(operation_id)
-        upload_started = bool(operation.get("remote_tail_job_id"))
+        upload_started = bool(operation.get("remote_tail_job_id")) or operation["status"] in {
+            "uploading", "installing", "completed_waiting_for_device",
+        }
+        if operation.get("install") and str(operation.get("remote_job_id", "")).startswith("dashboard:run:"):
+            # A lost legacy socket cannot prove whether the upload took place.
+            upload_started = True
 
         async def record_event(event_name, data):
-            nonlocal logs
+            nonlocal logs, upload_started
             name = str(event_name or "").lower()
             if isinstance(data, dict):
                 line = data.get("line") or data.get("message") or data.get("text")
@@ -6202,9 +6801,13 @@ class FingerprintAdmin:
                 ]
                 logs = (logs + new_lines)[-80:]
                 changes["logs"] = logs
-            if isinstance(progress, (int, float)):
-                changes["progress"] = max(0, min(100, int(progress)))
+            if type(progress) in (int, float) and 0 <= progress <= 100:
+                changes["progress"] = int(progress)
             if remote_status in {"compiling", "installing", "uploading", "running"}:
+                if remote_status in {"uploading", "installing"}:
+                    upload_started = True
+                if upload_started and remote_status in {"compiling", "running"}:
+                    remote_status = "installing"
                 changes.update(status=remote_status, step=remote_status)
             if changes:
                 self.registry.update_firmware_operation(operation_id, **changes)
@@ -6216,7 +6819,7 @@ class FingerprintAdmin:
                 operation.get("remote_tail_job_id")
                 or operation["remote_job_id"]
             )
-            current_step = "installing" if following_tail else "compiling"
+            current_step = "installing" if upload_started else "compiling"
             self.registry.update_firmware_operation(
                 operation_id, status=current_step, step=current_step, error=None
             )
@@ -6226,84 +6829,51 @@ class FingerprintAdmin:
                 on_event=record_event,
                 streaming=True,
             )
-            if isinstance(result, dict) and (
-                not result.get("queued_update_armed")
-                and (
-                    result.get("success") is False
-                    or str(result.get("status", "")).lower() in {
-                        "failed", "error", "cancelled"
-                    }
-                )
-            ):
-                raise DeviceBuilderError(
-                    result.get("error") or result.get("message")
-                    or "Device Builder firmware job failed",
-                    "job_failed",
-                )
-            queued_update_armed = bool(
-                isinstance(result, dict)
-                and result.get("queued_update_armed") is True
-            )
-            direct_install_completed = bool(
-                isinstance(result, dict)
-                and result.get("install_completed") is True
-            )
-            if operation["install"] and not following_tail and direct_install_completed:
-                upload_started = True
-            elif operation["install"] and not following_tail and queued_update_armed:
-                logs = (logs + [
-                    "Device Builder armed the OTA update for the next device wake-up"
-                ])[-80:]
-                self.registry.update_firmware_operation(
-                    operation_id, logs=logs
-                )
-            elif operation["install"] and not following_tail:
+            outcome = self.check_firmware_result(result)
+            if (operation["install"] and not following_tail and outcome != "deferred"
+                    and result.get("install_completed") is not True):
                 jobs = await client.command(
                     "firmware/get_jobs",
                     {"configuration": operation["configuration"]},
                 )
-                tail = next(
-                    (
-                        item for item in (jobs if isinstance(jobs, list) else [])
-                        if isinstance(item, dict)
-                        and str(item.get("depends_on") or "")
-                        == operation["remote_job_id"]
-                    ),
-                    None,
-                )
-                if tail:
-                    tail_job_id = self.remote_job_id(tail)
-                    upload_started = True
-                    self.registry.update_firmware_operation(
-                        operation_id, remote_tail_job_id=tail_job_id,
-                        status="installing", step="installing",
-                    )
-                    tail_result = await client.command(
-                        "firmware/follow_job",
-                        {"job_id": tail_job_id},
-                        on_event=record_event,
-                        streaming=True,
-                    )
-                    if isinstance(tail_result, dict) and (
-                        not tail_result.get("queued_update_armed")
-                        and (
-                            tail_result.get("success") is False
-                            or str(tail_result.get("status", "")).lower() in {
-                                "failed", "error", "cancelled"
-                            }
-                        )
-                    ):
-                        raise DeviceBuilderError(
-                            tail_result.get("error") or tail_result.get("message")
-                            or "Device Builder OTA upload failed",
-                            "job_failed",
-                        )
-                else:
+                tails = [
+                    item for item in (jobs if isinstance(jobs, list) else [])
+                    if isinstance(item, dict)
+                    and str(item.get("depends_on")) == operation["remote_job_id"]
+                    and item.get("configuration", operation["configuration"]) == operation["configuration"]
+                    and str(item.get("job_type", "upload")).lower() == "upload"
+                ]
+                tail_job_id = self.remote_job_id(tails[0]) if len(tails) == 1 else None
+                if not tail_job_id or tail_job_id == current_job_id:
                     raise DeviceBuilderError(
-                        "Device Builder did not expose the dependent OTA upload job"
+                        "Could not identify a unique OTA job. Check Device Builder before retrying.",
+                        "invalid_job",
                     )
+                upload_started = True
+                self.registry.update_firmware_operation(
+                    operation_id, remote_tail_job_id=tail_job_id,
+                    status="installing", step="installing",
+                )
+                tail_result = await client.command(
+                    "firmware/follow_job",
+                    {"job_id": tail_job_id},
+                    on_event=record_event,
+                    streaming=True,
+                )
+                outcome = self.check_firmware_result(tail_result)
             target_version = operation.get("target_version")
-            if target_version and operation.get("reader_id"):
+            if outcome == "deferred":
+                # The reader may still be running its old image. Do not equate
+                # an armed upload with a verified installation or replay it.
+                self.registry.update_firmware_operation(
+                    operation_id, status="queued_update_armed", step="queued_update_armed",
+                    finished_at=now_iso(),
+                )
+                if operation.get("reader_id"):
+                    self.audit_firmware_event(
+                        "firmware_queued_update_armed", operation["reader_id"], operation["configuration"]
+                    )
+            elif target_version and operation.get("reader_id"):
                 self.registry.update_firmware_operation(
                     operation_id, status="completed_waiting_for_device",
                     step="completed_waiting_for_device", progress=100,
@@ -6334,33 +6904,37 @@ class FingerprintAdmin:
             LOGGER.warning("Device Builder job %s failed: %s", operation_id, error.code)
             if error.code == "unavailable":
                 self.registry.update_firmware_operation(
-                    operation_id, status="queued", step="queued",
+                    operation_id, status="installing" if upload_started else "queued", step="queued",
                     error=f"Waiting for Device Builder: {str(error)[:420]}",
                 )
                 await asyncio.sleep(15)
                 if self.registry.firmware_operation(operation_id):
                     self.start_firmware_follow(operation_id)
                 return
-            if rollback and rollback.get("changed") and not upload_started:
+            recovery_note = ""
+            if rollback and not upload_started and error.code == "job_failed":
                 try:
                     client = self.device_builder_client()
-                    await self.restore_firmware_yaml(
-                        client, rollback["configuration"], rollback["content"], rollback["reader_id"]
-                    )
+                    restored = await self.restore_firmware_yaml(client, **rollback)
                 except DeviceBuilderError as rollback_error:
+                    restored = False
                     LOGGER.warning(
                         "Could not restore canonical YAML after failed job %s: %s",
                         operation_id, rollback_error.code,
                     )
+                if not restored:
+                    recovery_note = "Check the YAML in Device Builder before retrying. "
             status = "upload_failed" if upload_started else "compile_failed"
+            if error.code != "job_failed":
+                status = "failed"
             if operation.get("reader_id"):
                 self.audit_firmware_event(
-                    "firmware_upload_failed" if upload_started else "firmware_compile_failed",
+                    "firmware_" + status,
                     operation["reader_id"], operation["configuration"],
                 )
             self.registry.update_firmware_operation(
                 operation_id, status=status, step=status,
-                error=str(error)[:500], finished_at=now_iso(),
+                error=(recovery_note + str(error))[:500], finished_at=now_iso(),
             )
             getattr(self, "firmware_original_configs", {}).pop(operation_id, None)
 
@@ -6372,7 +6946,6 @@ class FingerprintAdmin:
             return "version_not_confirmed"
         reader = self.registry.reader(reader_id) or {}
         config = reader.get("config", {})
-        version_entity = self.ha.optional_reader_entity(config, "firmware_version")
         device_entity = config.get("device_status_entity")
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         saw_reconnect = False
@@ -6380,7 +6953,11 @@ class FingerprintAdmin:
             try:
                 await self.ha.refresh_states()
             except Exception:
-                pass
+                await asyncio.sleep(2)
+                continue
+            version_entity = self.ha.reader_entity(
+                reader_id, "firmware_version", required=False
+            )
             if device_entity:
                 device_state = self.ha.states.get(device_entity, {}).get("state")
                 saw_reconnect = saw_reconnect or device_state in {"on", "available"}
@@ -6394,11 +6971,23 @@ class FingerprintAdmin:
         return "version_not_confirmed" if saw_reconnect else "device_did_not_reconnect"
 
     def start_firmware_follow(self, operation_id):
+        followers = getattr(self, "firmware_followers", None)
+        if followers is None:
+            self.firmware_followers = followers = {}
+        current = followers.get(operation_id)
+        if current and not current.done() and current is not asyncio.current_task():
+            return current
         task = asyncio.create_task(
             self.follow_device_builder_operation(operation_id)
         )
+        followers[operation_id] = task
         self.firmware_tasks.add(task)
-        task.add_done_callback(self.firmware_tasks.discard)
+        def finished(completed):
+            self.firmware_tasks.discard(completed)
+            if followers.get(operation_id) is completed:
+                followers.pop(operation_id, None)
+        task.add_done_callback(finished)
+        return task
 
     async def build_esphome_firmware(self, request):
         self.require_admin_request(request)
@@ -6411,21 +7000,31 @@ class FingerprintAdmin:
             return self.device_builder_response(error)
         if preview["collision"]:
             raise web.HTTPConflict(text=preview["collision"])
-        if preview["exists"] and not payload.get("confirm_overwrite"):
-            raise web.HTTPConflict(text="Confirm the exact configuration overwrite first")
+        if preview["exists"]:
+            if payload.get("confirm_overwrite") is not True:
+                raise web.HTTPConflict(text="Confirm the exact configuration overwrite first")
+            if not preview.get("config_sha256") or preview["config_sha256"] != payload.get("expected_config_sha256"):
+                raise web.HTTPConflict(text="The YAML changed. Preview the existing configuration again.")
+        lock = self.firmware_update_lock(preview["configuration"])
+        if lock.locked():
+            raise web.HTTPConflict(text="A firmware operation is already being submitted for this configuration")
+        async with lock:
+            self.require_firmware_idle(preview["configuration"])
+            reader_id = str(payload.get("reader_id") or "").strip()
+            if reader_id:
+                reader = self.registry.reader(reader_id)
+                if not reader or reader["reader_type"] != "fingerprint":
+                    raise web.HTTPBadRequest(text="Select a valid fingerprint reader")
+            return await self.submit_esphome_build(payload, preview)
+
+    async def submit_esphome_build(self, payload, preview):
         device_name = str(payload.get("device_name", "")).strip().lower()
         configuration = preview["configuration"]
         client = self.device_builder_client()
         try:
             if preview["exists"]:
-                await client.command(
-                    "devices/update_config",
-                    {
-                        "configuration": configuration,
-                        "content": preview["yaml"],
-                        "allow_wipe": False,
-                    },
-                )
+                current = await self.require_builder_yaml(client, configuration, preview["config_sha256"])
+                await self.replace_builder_yaml(client, configuration, current, preview["yaml"])
             else:
                 if configuration != f"{device_name}.yaml":
                     raise web.HTTPConflict(
@@ -6504,18 +7103,44 @@ class FingerprintAdmin:
         if not configuration:
             raise web.HTTPConflict(text="Link this reader to its Device Builder configuration first")
         configuration = validate_esphome_configuration(configuration)
-        version_entity = self.ha.optional_reader_entity(config, "firmware_version")
+        version_entity = self.ha.reader_entity(reader_id, "firmware_version", required=False)
         installed = self.ha.states.get(version_entity, {}).get("state") if version_entity else None
         if installed in {None, "", "unknown", "unavailable"}:
             installed = None
         secret_keys = saved_profile.get("secret_keys") or config.get("firmware_secret_keys") or self.registry.esphome_secret_keys()
         return reader, str(profile), configuration, installed, esphome_secret_keys(secret_keys)
 
+    async def read_builder_yaml(self, client, configuration):
+        raw = await client.command("devices/get_config", {"configuration": configuration})
+        return self.device_builder_config_content(raw)
+
+    async def require_builder_yaml(self, client, configuration, expected_hash):
+        content = await self.read_builder_yaml(client, configuration)
+        if hashlib.sha256(content.encode("utf-8")).hexdigest() != expected_hash:
+            raise web.HTTPConflict(text="The Device Builder YAML changed. Check it before retrying.")
+        return content
+
+    async def replace_builder_yaml(self, client, configuration, expected, replacement):
+        # Native Device Builder compares under its file lock. Legacy Dashboard
+        # has no conditional edit API, so retain the checks on both sides.
+        try:
+            await client.command("devices/update_config", {
+                "configuration": configuration, "content": replacement,
+                "expected": expected, "allow_wipe": False,
+            })
+        except DeviceBuilderError as error:
+            # A precondition error can include an excerpt of the private YAML.
+            if error.code == "precondition_failed":
+                raise web.HTTPConflict(text="The Device Builder YAML changed. Check it before retrying.") from None
+            raise
+        await self.require_builder_yaml(
+            client, configuration, hashlib.sha256(replacement.encode("utf-8")).hexdigest()
+        )
+
     async def canonical_reader_firmware_preflight(self, reader_id):
         reader, profile, configuration, installed, secret_keys = self.reader_firmware_update_details(reader_id)
         client = self.device_builder_client()
-        raw = await client.command("devices/get_config", {"configuration": configuration})
-        content = self.device_builder_config_content(raw)
+        content = await self.read_builder_yaml(client, configuration)
         config_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         package = patch_managed_firmware_ref(content, READER_FIRMWARE_REF, profile)
         ref_state = managed_ref_state(package["current_ref"])
@@ -6584,6 +7209,10 @@ class FingerprintAdmin:
             self.firmware_update_locks[configuration] = lock
         return lock
 
+    def require_firmware_idle(self, configuration):
+        if self.registry.has_active_firmware_operation(configuration):
+            raise web.HTTPConflict(text="A firmware operation is already running for this configuration")
+
     def audit_firmware_event(self, event_type, reader_id, configuration):
         self.registry.add_event(
             event_type, detail=f"reader={reader_id}; configuration={configuration}",
@@ -6602,15 +7231,20 @@ class FingerprintAdmin:
         self.audit_firmware_event("firmware_update_prepared", reader_id, preflight["configuration"])
         return web.json_response(self.public_firmware_prepare(preflight))
 
-    async def restore_firmware_yaml(self, client, configuration, original, reader_id):
+    async def restore_firmware_yaml(self, client, configuration, original, reader_id, patched_hash):
+        # A compilation can take minutes. Never replace an intervening manual edit.
         try:
-            await client.command(
-                "devices/update_config",
-                {"configuration": configuration, "content": original, "allow_wipe": False},
-            )
+            current = await self.read_builder_yaml(client, configuration)
+            if current == original:
+                self.audit_firmware_event("firmware_rollback_completed", reader_id, configuration)
+                return True
+            if hashlib.sha256(current.encode("utf-8")).hexdigest() != patched_hash:
+                self.audit_firmware_event("firmware_rollback_skipped", reader_id, configuration)
+                return False
+            await self.replace_builder_yaml(client, configuration, current, original)
             self.audit_firmware_event("firmware_rollback_completed", reader_id, configuration)
             return True
-        except DeviceBuilderError:
+        except (DeviceBuilderError, web.HTTPConflict):
             self.audit_firmware_event("firmware_rollback_failed", reader_id, configuration)
             return False
 
@@ -6629,37 +7263,43 @@ class FingerprintAdmin:
             return self.device_builder_response(error)
         if initial["config_sha256"] != expected_hash:
             raise web.HTTPConflict(text="The canonical Device Builder YAML changed; prepare the update again")
+        if payload.get("expected_configuration") != initial["configuration"]:
+            raise web.HTTPConflict(text="Check the linked configuration and prepare the update again")
         if initial["update_state"] in {"custom_ref", "newer_than_supported"}:
             raise web.HTTPConflict(text="This reader uses a protected custom or newer firmware ref")
         lock = self.firmware_update_lock(initial["configuration"])
         if lock.locked():
             raise web.HTTPConflict(text="A firmware update is already running for this configuration")
         async with lock:
+            self.require_firmware_idle(initial["configuration"])
             try:
                 preflight = await self.canonical_reader_firmware_preflight(reader_id)
             except (TypeError, ValueError) as error:
                 raise web.HTTPConflict(text=str(error))
             except DeviceBuilderError as error:
                 return self.device_builder_response(error)
-            if preflight["config_sha256"] != expected_hash:
+            if (preflight["config_sha256"] != expected_hash
+                    or preflight["configuration"] != initial["configuration"]
+                    or preflight["update_state"] in {"custom_ref", "newer_than_supported"}):
                 raise web.HTTPConflict(text="The canonical Device Builder YAML changed; prepare the update again")
             client = self.device_builder_client()
             try:
                 await self.ensure_reader_firmware_secrets(
                     client, preflight["configuration"], preflight["secret_keys"]
                 )
+                current = await self.require_builder_yaml(client, preflight["configuration"], expected_hash)
             except DeviceBuilderError as error:
                 return self.device_builder_response(error)
             changed = preflight["current_ref"] != READER_FIRMWARE_REF
+            target_hash = hashlib.sha256(preflight["patched_content"].encode("utf-8")).hexdigest() if changed else expected_hash
+            rollback = {
+                "configuration": preflight["configuration"], "original": preflight["content"],
+                "reader_id": reader_id, "patched_hash": target_hash,
+            }
             if changed:
                 try:
-                    await client.command(
-                        "devices/update_config",
-                        {
-                            "configuration": preflight["configuration"],
-                            "content": preflight["patched_content"],
-                            "allow_wipe": False,
-                        },
+                    await self.replace_builder_yaml(
+                        client, preflight["configuration"], current, preflight["patched_content"]
                     )
                 except DeviceBuilderError as error:
                     return self.device_builder_response(error)
@@ -6668,34 +7308,39 @@ class FingerprintAdmin:
                 validation = await client.command(
                     "devices/validate", {"configuration": preflight["configuration"]}
                 )
-                if isinstance(validation, Mapping) and validation.get("success") is False:
+                if not self.builder_success(validation):
                     raise DeviceBuilderError("Device Builder rejected the updated YAML", "validation_failed")
             except DeviceBuilderError as error:
-                if changed:
-                    await self.restore_firmware_yaml(client, preflight["configuration"], preflight["content"], reader_id)
+                if changed and not await self.restore_firmware_yaml(client, **rollback):
+                    error = DeviceBuilderError("Validation failed. Check the YAML in Device Builder before retrying.")
                 self.audit_firmware_event("firmware_validation_failed", reader_id, preflight["configuration"])
                 return web.json_response(
                     {"ok": False, "error": str(error), "code": "validation_failed"}, status=422
                 )
             try:
+                await self.require_builder_yaml(client, preflight["configuration"], target_hash)
+            except DeviceBuilderError as error:
+                return self.device_builder_response(error)
+            try:
                 remote_result = await client.command(
                     "firmware/install", {"configuration": preflight["configuration"], "port": "OTA"}
                 )
                 remote_job_id = self.remote_job_id(remote_result)
-            except DeviceBuilderError as error:
-                if changed:
-                    await self.restore_firmware_yaml(client, preflight["configuration"], preflight["content"], reader_id)
-                self.audit_firmware_event("firmware_compile_failed", reader_id, preflight["configuration"])
-                return self.device_builder_response(error)
+            except DeviceBuilderError:
+                # The command may have reached Device Builder even if its reply
+                # never arrived. Do not retry it or change the file underneath it.
+                self.audit_firmware_event("firmware_install_unconfirmed", reader_id, preflight["configuration"])
+                return self.device_builder_response(DeviceBuilderError(
+                    "Installation could not be confirmed. Check Device Builder before retrying.",
+                    "install_unconfirmed",
+                ))
             operation_id = secrets.token_urlsafe(9)
             operation = self.registry.create_firmware_operation(
                 operation_id, preflight["configuration"], True, reader_id, remote_job_id,
                 READER_FIRMWARE_VERSION, "managed_update",
             )
-            self.firmware_original_configs[operation_id] = {
-                "content": preflight["content"], "changed": changed,
-                "reader_id": reader_id, "configuration": preflight["configuration"],
-            }
+            if changed:
+                self.firmware_original_configs[operation_id] = rollback
             self.start_firmware_follow(operation_id)
             return web.json_response(operation)
 
@@ -6736,6 +7381,11 @@ class FingerprintAdmin:
         return web.json_response({"ok": True, "reader_id": reader_id})
 
     def validate_reader_config(self, reader_type, config):
+        if not isinstance(config, dict):
+            raise web.HTTPBadRequest(text="Reader configuration must be an object")
+        for key, value in config.items():
+            if key.endswith("_entity") and not isinstance(value, str):
+                raise web.HTTPBadRequest(text=f"{key} must be an entity ID string")
         required = (
             ("transaction_entity", "code_entity", "action_entity")
             if reader_type == "keypad"
@@ -6799,7 +7449,9 @@ class FingerprintAdmin:
         if not reader:
             raise web.HTTPNotFound(text="Reader not found")
         try:
-            new_config = payload.get("config") if isinstance(payload.get("config"), dict) else None
+            new_config = payload.get("config") if "config" in payload else None
+            if "config" in payload and not isinstance(new_config, dict):
+                raise web.HTTPBadRequest(text="Reader configuration must be an object")
             if new_config is not None:
                 self.validate_reader_config(reader["reader_type"], new_config)
             self.registry.update_reader(
@@ -6819,12 +7471,7 @@ class FingerprintAdmin:
         reader = self.registry.reader(reader_id)
         if not reader or reader["reader_type"] != "fingerprint":
             raise web.HTTPNotFound(text="Fingerprint reader not found")
-        config = reader.get("config", {})
-        entity_id = str((
-            self.ha.entities.get("display_language")
-            if config.get("legacy_autodiscovery")
-            else self.ha.optional_reader_entity(config, "display_language")
-        ) or "").strip()
+        entity_id = self.ha.reader_entity(reader_id, "display_language", required=False)
         if not entity_id:
             raise web.HTTPConflict(
                 text="This reader has no display language entity configured"
@@ -7289,23 +7936,54 @@ class FingerprintAdmin:
         )
         return web.json_response({"ok": True})
 
+    async def activity(self, request):
+        self.require_admin_request(request)
+        try:
+            query = ActivityQuery(await request.json(), self.registry.activity_cutoff())
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid activity filters") from None
+        export = request.match_info["format"] == "export"
+        result = await asyncio.to_thread(query.run, self.registry.path, export)
+        if export:
+            return web.Response(
+                body=result, content_type="text/csv", charset="utf-8",
+                headers={"Content-Disposition": 'attachment; filename="access-manager-activity.csv"'},
+            )
+        return web.json_response(result)
+
     async def set_log_retention(self, request):
         self.require_admin_request(request)
         payload = await request.json()
-        try:
-            self.registry.set_log_retention_days(int(payload.get("days")))
-        except (TypeError, ValueError) as error:
-            raise web.HTTPBadRequest(text=str(error))
+        if "expected_days" in payload:
+            expected = payload["expected_days"]
+            if type(expected) is not int or expected not in LOG_RETENTION_DAYS:
+                raise web.HTTPBadRequest(text="Invalid previous log retention period")
+            if expected != self.registry.log_retention_days():
+                raise web.HTTPConflict(text="Log retention changed. Refresh and try again.")
+        days = payload.get("days")
+        if type(days) is not int or days not in LOG_RETENTION_DAYS:
+            raise web.HTTPBadRequest(text="Unsupported log retention period")
+        if (days < self.registry.log_retention_days() and payload.get("acknowledge") is not True
+                and self.registry.connection.execute(
+                    "SELECT 1 FROM events WHERE occurred_at < ? LIMIT 1",
+                    (self.registry.activity_cutoff(days),),
+                ).fetchone()):
+            raise web.HTTPConflict(text="Confirm deletion of older activity records")
+        self.registry.set_log_retention_days(days)
         return web.json_response(
             {"ok": True, "days": self.registry.log_retention_days()}
         )
 
     def application(self):
-        app = web.Application(client_max_size=32 * 1024)
+        app = web.Application(
+            client_max_size=32 * 1024,
+            middlewares=[self.ingress_authentication, self.device_builder_ingress_context],
+        )
         app.router.add_get("/", self.index)
         app.router.add_static("/assets/", ASSETS_PATH, show_index=False)
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/state", self.state)
+        app.router.add_post("/api/activity/{format:search|export}", self.activity)
         app.router.add_post("/api/users/enroll", self.enroll)
         app.router.add_post("/api/users/import", self.import_existing)
         app.router.add_put("/api/users/{slot}", self.rename)
