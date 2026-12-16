@@ -11,6 +11,11 @@ if (scripts.length !== 1) {
 }
 
 new Function(scripts[0][1]);
+const activityModule = await readFile(new URL("../access_manager/app/assets/activity.js", import.meta.url), "utf8");
+new Function(activityModule);
+if (!html.includes('<script src="assets/activity.js"></script>') || /localStorage|sessionStorage/.test(activityModule)) {
+  throw new Error("The activity view must load without persisting searches or records");
+}
 const sessionModule = await readFile(new URL("../access_manager/app/assets/device-builder-session.js", import.meta.url), "utf8");
 new Function(sessionModule);
 if (!html.includes('<script src="assets/device-builder-session.js"></script>')) {
@@ -33,6 +38,11 @@ for (const marker of [
   'data-tab="automations"',
   'data-tab="settings"',
   'data-tab="logs"',
+  'id="log-export"',
+  'id="log-from"',
+  'id="log-to"',
+  'id="log-door"',
+  'id="log-next"',
   'class="mobile-tabs"',
   'id="mobile-tab-select"',
   'responsive-table',

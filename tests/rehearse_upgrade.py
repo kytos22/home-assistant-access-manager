@@ -23,7 +23,7 @@ APP_PATH = ROOT / "access_manager/app/main.py"
 KEY_FILES = ("credential_encryption.key", "esphome_connection.key")
 TABLES = (
     "people", "users", "doors", "readers", "keypad_credentials",
-    "shared_keypad_credentials", "settings", "mobile_nfc_permissions",
+    "shared_keypad_credentials", "settings", "mobile_nfc_permissions", "events",
 )
 
 
@@ -115,6 +115,12 @@ def run_rehearsal(baseline_ref):
         shared = original.add_shared_keypad_credential("Synthetic shared", "test-keypad", shared_value)
         original.save_esphome_connection("https://builder.example.test", "synthetic-builder-token", {}, 0)
         original.set_log_retention_days(90)
+        original.add_event("access_granted", detail="María synthetic", door_id="test-door")
+        original.connection.executemany(
+            "INSERT INTO events (occurred_at, event_type, detail) VALUES (?, ?, ?)",
+            [(released.now_iso(), "access_denied", f"synthetic {item}") for item in range(220)],
+        )
+        original.connection.commit()
         original.set_setting("upgrade_rehearsal", "before-snapshot")
         before = capture_rows(original)
         key_digests = {name: hashlib.sha256((released.DATA_DIR / name).read_bytes()).hexdigest() for name in KEY_FILES}
@@ -130,6 +136,10 @@ def run_rehearsal(baseline_ref):
         check(upgraded.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "migrated SQLite integrity")
         check(not upgraded.connection.execute("PRAGMA foreign_key_check").fetchall(), "migrated foreign-key integrity")
         verify_rows(upgraded, before, "existing data preserved")
+        history = candidate.ActivityQuery({"query":"maria"}, upgraded.activity_cutoff()).run(candidate.DB_PATH)
+        check(history["total"] == 1 and history["events"][0]["detail"] == "María synthetic",
+              "older activity remains searchable beyond the legacy window")
+        check(upgraded.log_retention_days() == 90, "activity retention setting survives upgrade")
         check(all(upgraded.person(i)["ha_person_id"] is None for i in identities.values()), "stable IDs start unresolved")
         check(upgraded.reveal_keypad_credential(personal) == personal_value, "personal credential decrypts after upgrade")
         check(upgraded.reveal_shared_keypad_credential(shared) == shared_value, "shared credential decrypts after upgrade")
@@ -146,6 +156,8 @@ def run_rehearsal(baseline_ref):
         check(upgraded.person(identities["unlinked"])["ha_person_entity_id"] is None, "unlink opt-out is preserved")
         upgraded.connection.close()
         restarted = candidate.Registry(candidate.DB_PATH)
+        check(restarted.activity_summary()["types"] == ["access_denied", "access_granted"],
+              "activity filters survive restart")
         cleanup.callback(restarted.connection.close)
         check(restarted.mobile_nfc_allowed(identities["granted"], "test-door"), "migrated binding survives registry restart")
         check(restarted.reveal_keypad_credential(personal) == personal_value, "credential remains decryptable after restart")

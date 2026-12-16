@@ -1175,6 +1175,11 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(self.events[-1][1]["action_executed"])
         self.assertEqual(self.events[-1][1]["door_id"], "front_door")
+        await self._report_states(admin, "locked", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual(len(openings), 1)
+        self.assertEqual(openings[0]["source"], "access_manager")
+        self.assertEqual(openings[0]["credential_type"], "mobile_nfc")
 
     async def test_mobile_nfc_permission_endpoint_uses_tag_and_allows_revoke(self):
         self.registry.link_ha_person(self.person_id, "person.example_person")
@@ -1507,6 +1512,11 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["credential_label"], "Cleaner")
         self.assertIsNone(payload["person_id"])
         self.assertTrue(payload["action_executed"])
+        await self._report_states(admin, "locked", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual(len(openings), 1)
+        self.assertEqual(openings[0]["source"], "access_manager")
+        self.assertEqual(openings[0]["credential_type"], "shared_keypad")
 
     async def test_keypad_capture_accepts_unmapped_action(self):
         self.registry.create_reader(
@@ -1990,6 +2000,140 @@ class DoorActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["previous_state"], "locked")
         self.assertEqual(events[0]["new_state"], "open")
 
+    async def _report_states(self, admin, *states, entity="lock.front_door"):
+        for previous, current in zip(states, states[1:]):
+            state = {**self.ha.states.get(entity, {}), "state": current}
+            self.ha.update_cached_state(entity, state)
+            await admin.handle_state_change(entity, state, {"state": previous})
+
+    async def test_nuki_fingerprint_then_keypad_unlatch_from_unlocked(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha, admin.capture_sessions = self.registry, self.ha, {}
+        contact = "binary_sensor.front_door_contact"
+        self.registry.set_door_sensor("front_door", contact)
+        self.ha.states["lock.front_door"]["state"] = "unlocked"
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        self.registry.create_reader(
+            "front_keypad", "Front keypad", "keypad", "front_door",
+            {"action_map": {"disarm": "open"}},
+        )
+        self.registry.add_keypad_credential(self.person_id, "front_keypad", "74081253")
+
+        # Both legitimate opens can happen inside the same correlation window.
+        await self.ha.process_access_event("matched|1|7|90|default", "front_reader")
+        await self._report_states(admin, "off", "on", entity=contact)
+        await self._report_states(admin, "unlocked", "open", "unlocking", "unlocked")
+        await self._report_states(admin, "on", "off", entity=contact)
+        await admin.process_keypad_event(
+            self.registry.reader("front_keypad"), "23", "74081253", "disarm"
+        )
+        await self._report_states(admin, "unlocked", "open", "unlocking", "unlocked")
+
+        self.assertEqual(self.service_calls, [
+            ("lock", "open", {"entity_id": "lock.front_door"}),
+        ] * 2)
+        events = list(reversed(self.registry.events()))
+        self.assertNotIn("74081253", json.dumps(events))
+        for kind in ("access_granted", "door_action_executed", "door_lock_opened"):
+            rows = [e for e in events if e["event_type"] == kind]
+            self.assertEqual([e["credential_type"] for e in rows], ["fingerprint", "keypad"])
+            for row in rows:
+                self.assertEqual(row["door_id"], "front_door")
+                self.assertEqual(row["entity_id"], "lock.front_door")
+                self.assertEqual(row["source"], "access_manager")
+                if kind == "door_lock_opened":
+                    self.assertEqual(
+                        (row["previous_state"], row["new_state"]), ("unlocked", "open")
+                    )
+        physical = [e for e in events if e["entity_id"] == contact]
+        self.assertEqual([e["event_type"] for e in physical], [
+            "door_physically_opened", "door_physically_closed",
+        ])
+        self.assertTrue(all(e["source"] == "external" and e["credential_type"] is None
+                            for e in physical))
+
+    async def test_latch_settling_does_not_consume_a_new_access_command(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        await self._report_states(admin, "locked", "open")
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|6|7|90|open", "front_reader")
+        await self._report_states(admin, "open", "unlocking", "unlocked", "opening", "open")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual([(e["source"], e["credential_type"]) for e in openings], [
+            ("access_manager", "fingerprint"), ("external", None),
+        ])
+        self.assertEqual([e["new_state"] for e in openings], ["open", "open"])
+
+    async def test_lock_reconnection_discards_pending_attribution(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|7|7|90|open", "front_reader")
+        await self._report_states(admin, "locked", "opening", "unavailable", "locked", "open")
+        rows = [e for e in self.registry.events() if e["event_type"].startswith("door_lock_")]
+        self.assertEqual([e["event_type"] for e in rows], ["door_lock_opened"])
+        self.assertEqual(rows[0]["source"], "external")
+        self.assertIsNone(rows[0]["credential_type"])
+
+    async def test_nuki_external_open_settling_does_not_hide_next_unlock(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        await self._report_states(
+            admin, "locked", "open", "unlocking", "unlocked",
+            "locking", "locked", "unlocking", "unlocked",
+        )
+        rows = list(reversed(self.registry.events()))
+        self.assertEqual([e["event_type"] for e in rows], [
+            "door_lock_opened", "door_lock_closed", "door_lock_opened",
+        ])
+        self.assertEqual([e["new_state"] for e in rows], ["open", "locked", "unlocked"])
+        self.assertTrue(all(e["source"] == "external" and e["credential_type"] is None
+                            for e in rows))
+
+    async def test_delayed_open_is_correlated_only_with_the_commanded_door(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.create_door("back_door", "Back door", "lock.back_door", "open")
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|2|7|90|default", "front_reader")
+        self.ha.recent_door_commands["lock.front_door"]["created_at"] -= 11
+        await self._report_states(admin, "locked", "open", entity="lock.back_door")
+        await self._report_states(admin, "locked", "opening", "open", "unlocking", "unlocked")
+        openings = [e for e in self.registry.events() if e["event_type"] == "door_lock_opened"]
+        self.assertEqual([(e["door_id"], e["source"], e["credential_type"]) for e in openings], [
+            ("front_door", "access_manager", "fingerprint"),
+            ("back_door", "external", None),
+        ])
+
+    async def test_jam_and_aborted_movements_do_not_create_false_successes(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|4|7|90|unlock", "front_reader")
+        await self._report_states(admin, "locked", "unlocking", "locked")
+        self.assertNotIn("lock.front_door", self.ha.recent_door_commands)
+        await self.ha.process_access_event("matched|5|7|90|open", "front_reader")
+        await self._report_states(admin, "locked", "opening", "jammed", "jammed")
+        rows = [e for e in self.registry.events() if e["event_type"].startswith("door_lock_")]
+        self.assertEqual([e["event_type"] for e in rows], ["door_lock_jammed"])
+        self.assertEqual(rows[0]["source"], "access_manager")
+        self.assertEqual(rows[0]["credential_type"], "fingerprint")
+        self.assertNotIn("lock.front_door", self.ha.recent_door_commands)
+
+    async def test_expired_command_cannot_claim_a_later_manual_unlock(self):
+        admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
+        admin.registry, admin.ha = self.registry, self.ha
+        self.registry.put_user(7, "Example Person", reader_id="front_reader")
+        await self.ha.process_access_event("matched|3|7|90|default", "front_reader")
+        pending = self.ha.recent_door_commands["lock.front_door"]
+        pending["created_at"] -= APP.DOOR_COMMAND_CORRELATION_SECONDS + 1
+        await self._report_states(admin, "locked", "unlocked")
+        event = self.registry.events()[0]
+        self.assertEqual(event["event_type"], "door_lock_opened")
+        self.assertEqual(event["source"], "external")
+        self.assertIsNone(event["credential_type"])
+
     async def test_access_manager_door_command_is_correlated_with_state_change(self):
         admin = APP.FingerprintAdmin.__new__(APP.FingerprintAdmin)
         admin.registry = self.registry
@@ -2132,6 +2276,10 @@ class RegistryMigrationTests(unittest.TestCase):
                 );
                 """
             )
+            connection.execute(
+                "INSERT INTO events(occurred_at, event_type, detail) VALUES (?, ?, ?)",
+                (APP.now_iso(), "access_granted", "Legacy entry"),
+            )
             connection.commit()
             connection.close()
 
@@ -2147,8 +2295,12 @@ class RegistryMigrationTests(unittest.TestCase):
                 ).fetchall()
             }
             self.assertTrue({
-                "door_id", "entity_id", "source", "previous_state", "new_state"
+                "door_id", "entity_id", "source", "previous_state", "new_state",
+                "credential_type",
             }.issubset(event_columns))
+            legacy = registry.events()[0]
+            self.assertEqual(legacy["detail"], "Legacy entry")
+            self.assertIsNone(legacy["credential_type"])
             registry.connection.close()
 
     def test_pre_release_plaintext_credentials_are_encrypted_and_scrubbed(self):

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.2
+
+- Attribute lock activity to the matching fingerprint, keypad, shared keypad code or mobile NFC action. The log and CSV include the credential method when known.
+- Record one opening when a latch retracts and the lock returns to its unlocked state. Keep physical contact events separate.
+- Record a jammed lock without reporting a successful opening or closing. Keep existing history and permissions on upgrade.
+
+## 0.16.1
+
+- Search all retained activity by text, door, event and local dates. Browse stable pages and export filtered results as CSV.
+- Reduce background polling traffic and confirm shorter retention periods before deleting older records.
+- Hide delayed credential reveals and clear the panel when administrator access is revoked.
+- Protect concurrent Device Builder YAML edits and distinguish deferred OTA jobs from verified installations.
+
 ## 0.16.0
 
 - Improves panel layout, search, filtering, accessibility, and mobile usability.

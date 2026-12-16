@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
@@ -14,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, urlparse
 from pathlib import Path
 from collections.abc import Mapping
+from contextlib import closing
 from contextvars import ContextVar
 
 from aiohttp import (
@@ -54,6 +57,8 @@ READER_FIRMWARE_FILES = {
 OPTIONS_PATH = DATA_DIR / "options.json"
 INDEX_PATH = Path(__file__).with_name("index.html")
 ASSETS_PATH = Path(__file__).with_name("assets")
+LOG_RETENTION_DAYS = (1, 7, 14, 30, 90, 180, 365)
+LOG_CAPACITY = 10_000
 
 LOG_LEVELS = {
     "debug": logging.DEBUG,
@@ -171,7 +176,7 @@ logging.basicConfig(
 LOGGER = logging.getLogger("fingerprint_admin")
 DELETE_RETRY_SECONDS = 30
 FIRMWARE_TERMINAL_STATUSES = (
-    "completed", "completed_verified", "version_not_confirmed",
+    "completed", "completed_verified", "queued_update_armed", "version_not_confirmed",
     "device_did_not_reconnect", "compile_failed", "upload_failed",
     "validation_failed", "failed", "cancelled",
 )
@@ -194,7 +199,10 @@ DENIED_ATTEMPT_THRESHOLDS = (1, 2, 3, 5, 10)
 DENIED_ATTEMPT_WINDOWS = (1, 2, 5, 10, 15, 30)
 KEYPAD_PACKET_SETTLE_SECONDS = 0.1
 KEYPAD_PACKET_MAX_SPAN_SECONDS = 2.0
-DOOR_COMMAND_CORRELATION_SECONDS = 10.0
+# Allow the HA request timeout (15 s) plus a short MQTT reporting delay.
+DOOR_COMMAND_CORRELATION_SECONDS = 20.0
+DOOR_MOVEMENT_SECONDS = 30.0
+DOOR_CREDENTIAL_TYPES = {"fingerprint", "keypad", "shared_keypad", "mobile_nfc"}
 DISPLAY_EVENT_KINDS = {"door_opened", "credential_captured", "keypad_denied"}
 DISPLAY_OPENING_ACTIONS = {"open", "unlock", "turn_on", "press", "open_cover"}
 
@@ -1130,11 +1138,126 @@ class DeviceBuilderClient(DeviceBuilderProtocol):
         super().__init__(ExternalDeviceBuilderTransport(base_url, token, username, password))
 
 
+class ActivityQuery:
+    """Bounded, read-only activity search shared by the panel and CSV download."""
+
+    # Explicit public columns, also used as CSV headers. Future private
+    # columns in either table must not become part of the export by default.
+    projection = (
+        "e.id, e.occurred_at, e.event_type, e.door_id, d.name AS door_name, e.entity_id, "
+        "e.source, e.previous_state, e.new_state, e.slot, e.confidence, e.detail, "
+        "e.credential_type"
+    )
+    tables = " FROM events e LEFT JOIN doors d ON d.id = e.door_id "
+
+    def __init__(self, payload, cutoff):
+        if not isinstance(payload, dict) or set(payload) - {
+            "page", "page_size", "snapshot", "query", "event_type", "door_id",
+            "start", "end", "translated_types",
+        }:
+            raise ValueError("Invalid activity filters")
+        self.page = payload.get("page", 1)
+        self.page_size = payload.get("page_size", 25)
+        self.snapshot = payload.get("snapshot")
+        if (type(self.page) is not int or not 1 <= self.page <= LOG_CAPACITY
+                or type(self.page_size) is not int or self.page_size not in (10, 25, 50, 100)
+                or ("snapshot" in payload and (
+                    type(self.snapshot) is not int or not 0 <= self.snapshot <= 2**63 - 1
+                ))):
+            raise ValueError("Invalid activity page")
+        for key in ("query", "event_type", "door_id", "start", "end"):
+            value = payload.get(key, "")
+            if not isinstance(value, str) or len(value) > 160 or re.search(r"[\x00\ud800-\udfff]", value):
+                raise ValueError("Invalid activity filter")
+        translated = payload.get("translated_types", [])
+        if (not isinstance(translated, list) or len(translated) > 128
+                or any(not isinstance(item, str) or len(item) > 128
+                       or re.search(r"[\x00\ud800-\udfff]", item) for item in translated)):
+            raise ValueError("Invalid activity labels")
+        start, end = payload.get("start"), payload.get("end")
+        for value in (start, end):
+            if value:
+                if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", value):
+                    raise ValueError("Invalid UTC date")
+                datetime.fromisoformat(value)
+        if start and end and start >= end:
+            raise ValueError("Invalid date range")
+
+        conditions = ["e.id <= ?", "e.occurred_at >= ?"]
+        self.params = [max(start or "", cutoff)]
+        if end:
+            conditions.append("e.occurred_at < ?")
+            self.params.append(end)
+        for key in ("event_type", "door_id"):
+            if payload.get(key):
+                conditions.append(f"e.{key} = ?")
+                self.params.append(payload[key])
+        query = normalized(payload.get("query"))
+        if query:
+            # Use literal substring matching. A search for % or _ is not a wildcard.
+            search = (
+                "instr(activity_text(e.detail, e.door_id, d.name, e.entity_id, "
+                "e.event_type, e.source, e.previous_state, e.new_state, e.slot, e.credential_type), ?)"
+            )
+            self.params.append(query)
+            if translated:
+                search += " OR e.event_type IN (" + ",".join("?" for _ in translated) + ")"
+                self.params.extend(translated)
+            conditions.append(f"({search})")
+        self.where = " WHERE " + " AND ".join(conditions) + " ORDER BY e.id DESC"
+
+    @staticmethod
+    def csv_value(value):
+        if isinstance(value, str):
+            # Neutralize spreadsheet formulas even after leading whitespace.
+            if re.match(r"^[\s\x00-\x1f\ufeff]*[=+\-@＝＋－＠]", value):
+                return "'" + value
+        return value
+
+    def run(self, path, export=False):
+        # A separate WAL snapshot keeps slow text scans and CSV formatting off the
+        # event loop and never shares the registry's writable connection across threads.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.create_function("activity_text", -1, lambda *values: normalized(
+                " ".join(str(value) for value in values if value is not None)
+            ))
+            db.execute("BEGIN")
+            latest = db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
+            snapshot = latest if self.snapshot is None else min(self.snapshot, latest)
+            params = [snapshot, *self.params]
+            select = "SELECT " + self.projection + self.tables
+            if export:
+                output = io.StringIO(newline="")
+                writer = csv.writer(output, quoting=csv.QUOTE_ALL)
+                rows = db.execute(select + self.where, params)
+                writer.writerow(column[0] for column in rows.description)
+                for row in rows:
+                    writer.writerow(self.csv_value(value) for value in row)
+                return output.getvalue().encode("utf-8-sig")
+
+            # Scan a maximum of 10,000 IDs once, then read details for just one page.
+            ids = [row[0] for row in db.execute("SELECT e.id" + self.tables + self.where, params)]
+            total = len(ids)
+            page = min(self.page, max(1, (total + self.page_size - 1) // self.page_size))
+            offset = (page - 1) * self.page_size
+            page_ids = ids[offset:offset + self.page_size]
+            events = []
+            if page_ids:
+                sql = select + " WHERE e.id IN (" + ",".join("?" for _ in page_ids) + ") ORDER BY e.id DESC"
+                events = [dict(row) for row in db.execute(sql, page_ids)]
+            return {
+                "events": events, "page": page, "page_size": self.page_size,
+                "total": total, "snapshot": snapshot,
+            }
+
+
 class Registry:
     def __init__(self, path):
         self._credential_cipher = None
         self._esphome_cipher = None
         DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = Path(path).resolve()
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(
@@ -1162,8 +1285,10 @@ class Registry:
                 entity_id TEXT,
                 source TEXT,
                 previous_state TEXT,
-                new_state TEXT
+                new_state TEXT,
+                credential_type TEXT
             );
+            CREATE INDEX IF NOT EXISTS events_occurred_at ON events(occurred_at);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -1436,7 +1561,8 @@ class Registry:
             row[1] for row in self.connection.execute("PRAGMA table_info(events)").fetchall()
         }
         for column in (
-            "door_id", "entity_id", "source", "previous_state", "new_state"
+            "door_id", "entity_id", "source", "previous_state", "new_state",
+            "credential_type",
         ):
             if column not in event_columns:
                 self.connection.execute(f"ALTER TABLE events ADD COLUMN {column} TEXT")
@@ -3021,21 +3147,36 @@ class Registry:
         self.connection.commit()
         return cursor.rowcount > 0
 
+    def add_reader_event(
+        self, reader, event_type, credential_type, detail=None, slot=None, confidence=None,
+    ):
+        door_id = reader.get("door_id") if reader else None
+        door = self.connection.execute(
+            "SELECT entity_id FROM doors WHERE id = ?", (door_id,)
+        ).fetchone()
+        self.add_event(
+            event_type, slot, confidence, detail, door_id=door_id,
+            entity_id=door["entity_id"] if door else None,
+            source="access_manager", credential_type=credential_type,
+        )
+
     def add_event(
         self, event_type, slot=None, confidence=None, detail=None, *, door_id=None,
         entity_id=None, source=None, previous_state=None, new_state=None,
+        credential_type=None,
     ):
         self.connection.execute(
             """
             INSERT INTO events(
                 occurred_at, event_type, slot, confidence, detail, door_id,
-                entity_id, source, previous_state, new_state
+                entity_id, source, previous_state, new_state, credential_type
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_iso(), event_type, slot, confidence, detail, door_id,
                 entity_id, source, previous_state, new_state,
+                credential_type if credential_type in DOOR_CREDENTIAL_TYPES else None,
             ),
         )
         self.purge_events(commit=False)
@@ -3043,31 +3184,53 @@ class Registry:
 
     def events(self, limit=200):
         rows = self.connection.execute(
-            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM events WHERE occurred_at >= ? ORDER BY id DESC LIMIT ?",
+            (self.activity_cutoff(), limit),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def activity_cutoff(self, days=None):
+        return (datetime.now(timezone.utc) - timedelta(days=days or self.log_retention_days())).isoformat(
+            timespec="seconds"
+        )
+
+    def activity_summary(self):
+        # IDs change on append or expiry, even when the record count stays at the cap.
+        rows = self.connection.execute(
+            "SELECT event_type, MIN(id), MAX(id) FROM events WHERE occurred_at >= ? "
+            "GROUP BY event_type ORDER BY event_type", (self.activity_cutoff(),)
+        ).fetchall()
+        return {
+            "first": min((row[1] for row in rows), default=0),
+            "latest": max((row[2] for row in rows), default=0),
+            "types": [row[0] for row in rows],
+        }
 
     def log_retention_days(self):
         try:
             value = int(self.setting("log_retention_days") or 30)
         except (TypeError, ValueError):
             value = 30
-        return value if value in {1, 7, 14, 30, 90, 180, 365} else 30
+        return value if value in LOG_RETENTION_DAYS else 30
 
     def set_log_retention_days(self, days):
-        days = int(days)
-        if days not in {1, 7, 14, 30, 90, 180, 365}:
+        if type(days) is not int or days not in LOG_RETENTION_DAYS:
             raise ValueError("Unsupported log retention period")
-        self.set_setting("log_retention_days", str(days))
-        self.purge_events()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO settings(key, value) VALUES ('log_retention_days', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(days),)
+            )
+            self.purge_events(commit=False)
 
     def purge_events(self, commit=True):
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.log_retention_days())).isoformat(
-            timespec="seconds"
-        )
-        self.connection.execute("DELETE FROM events WHERE occurred_at < ?", (cutoff,))
         self.connection.execute(
-            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 10000)"
+            "DELETE FROM events WHERE occurred_at < ?", (self.activity_cutoff(),)
+        )
+        # One primary-key range, including for registries with gaps in their IDs.
+        self.connection.execute(
+            "DELETE FROM events WHERE id <= "
+            "(SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?)", (LOG_CAPACITY,)
         )
         if commit:
             self.connection.commit()
@@ -3339,6 +3502,7 @@ class HomeAssistant:
         self.tag_refresh_task = None
         self.tag_scan_tasks = set()
         self.recent_door_commands = {}
+        self.door_movements = {}
         self.dashboard_jobs = {}
 
     async def start(self):
@@ -3523,7 +3687,7 @@ class HomeAssistant:
             actions.remove("open")
         return actions
 
-    async def execute_door_action(self, door, action):
+    async def execute_door_action(self, door, action, *, credential_type=None):
         entity_id = door.get("entity_id") if door else None
         if not entity_id or entity_id not in self.states:
             raise RuntimeError("The configured door entity is unavailable")
@@ -3538,31 +3702,79 @@ class HomeAssistant:
             "unlock": {"open", "unlocked"},
             "lock": {"locked"},
         }.get(action, set())
+        command = None
         if expected_states:
-            self.recent_door_commands[entity_id] = {
+            # Register before awaiting HA: an MQTT state can precede the HTTP
+            # response. Never keep a credential identifier or name here.
+            command = {
                 "expected_states": expected_states,
                 "created_at": asyncio.get_running_loop().time(),
+                "door_id": door.get("id"),
+                "credential_type": credential_type,
             }
+            self.recent_door_commands[entity_id] = command
         try:
             await self.call_service(domain, action, {"entity_id": entity_id})
-        except Exception:
-            self.recent_door_commands.pop(entity_id, None)
+        except (Exception, asyncio.CancelledError):
+            # A late failure must not discard a newer request for this lock.
+            if self.recent_door_commands.get(entity_id) is command:
+                self.recent_door_commands.pop(entity_id, None)
             raise
 
-    def door_change_source(self, entity_id, new_state):
+    def lock_activity(self, entity_id, old_state, new_state):
+        """Return one observed motor transition and its matching command, if any."""
         now = asyncio.get_running_loop().time()
-        expired = [
-            pending_entity
-            for pending_entity, command in self.recent_door_commands.items()
-            if now - command["created_at"] > DOOR_COMMAND_CORRELATION_SECONDS
-        ]
-        for pending_entity in expired:
-            self.recent_door_commands.pop(pending_entity, None)
-        command = self.recent_door_commands.get(entity_id)
-        if command and new_state in command["expected_states"]:
-            self.recent_door_commands.pop(entity_id, None)
-            return "access_manager"
-        return "external"
+        pending = self.recent_door_commands
+        movements = self.door_movements
+        command = pending.get(entity_id)
+        if command and now - command["created_at"] > DOOR_COMMAND_CORRELATION_SECONDS:
+            pending.pop(entity_id)
+            command = None
+
+        # A restore or reconnection is not evidence that the lock moved.
+        missing = {"", "unknown", "unavailable"}
+        if old_state in missing or new_state in missing:
+            pending.pop(entity_id, None)
+            movements.pop(entity_id, None)
+            return None
+        if old_state == new_state:
+            return None
+
+        moving = {"opening", "unlocking", "locking"}
+        movement = movements.pop(entity_id, None)
+        if old_state not in moving or not movement or now - movement[1] > DOOR_MOVEMENT_SECONDS:
+            movement = (old_state, now)
+        if new_state in moving:
+            movements[entity_id] = movement
+            return None
+
+        # Nuki may unlatch an already unlocked door. Record the explicit
+        # "open" immediately, then ignore its open -> [unlocking] -> unlocked
+        # return. Do not consume a new command while the latch is settling.
+        origin = movement[0]
+        if origin == "open" and new_state == "unlocked":
+            if old_state == "locking" and command and command["created_at"] <= movement[1]:
+                pending.pop(entity_id)  # Aborted lock, not a latch settling.
+            return None
+
+        event_type = {
+            "locked": "door_lock_closed",
+            "unlocked": "door_lock_opened",
+            "open": "door_lock_opened",
+            "jammed": "door_lock_jammed",
+        }.get(new_state)
+        if not event_type:
+            pending.pop(entity_id, None)
+            return None
+        pending.pop(entity_id, None)
+        if command and new_state != "jammed" and new_state not in command["expected_states"]:
+            command = None
+        # Ignore a motor reversing back to its starting position, including
+        # open -> unlocking -> open chatter. A new latch cycle is distinct.
+        fresh_latch = new_state == "open" and (old_state == "opening" or command)
+        if origin == new_state and not fresh_latch:
+            return None
+        return event_type, command
 
     async def emit_door_action_event(
         self, door, action, source, event_id, reader=None, local_only=False,
@@ -3592,7 +3804,10 @@ class HomeAssistant:
             detail = f"{door['name']} · {payload['action']}"
             if reader:
                 detail += f" · {reader['name']}"
-            self.registry.add_event(event_type, detail=detail)
+            self.registry.add_event(
+                event_type, detail=detail, door_id=payload["door_id"],
+                entity_id=payload["door_entity_id"], source="access_manager",
+            )
         except Exception as error:
             payload["action_error"] = str(error)[:240]
             event_type = (
@@ -3602,7 +3817,10 @@ class HomeAssistant:
             detail = f"{door_name} · {payload['action']} · {error}"
             if reader:
                 detail += f" · {reader['name']}"
-            self.registry.add_event(event_type, detail=detail)
+            self.registry.add_event(
+                event_type, detail=detail, door_id=payload["door_id"],
+                entity_id=payload["door_entity_id"], source="access_manager",
+            )
             LOGGER.error(
                 "Door action failed: source=%s door=%s reader=%s action=%s error=%s",
                 source, payload["door_id"], reader_id, payload["action"], error,
@@ -4079,16 +4297,22 @@ class HomeAssistant:
         payload["action_error"] = None
         if authorized and door:
             try:
-                await self.execute_door_action(door, resolved_action)
+                await self.execute_door_action(
+                    door, resolved_action, credential_type=credential_type
+                )
                 payload["action_executed"] = True
                 self.registry.add_event(
                     "door_action_executed",
+                    door_id=door["id"], entity_id=door["entity_id"],
+                    source="access_manager", credential_type=credential_type,
                     detail=f"{door['name']} · {resolved_action}",
                 )
             except Exception as error:
                 payload["action_error"] = str(error)[:240]
                 self.registry.add_event(
                     "door_action_failed",
+                    door_id=door["id"], entity_id=door["entity_id"],
+                    source="access_manager", credential_type=credential_type,
                     detail=f"{door['name']} · {resolved_action} · {error}",
                 )
                 LOGGER.error(
@@ -4317,6 +4541,10 @@ class HomeAssistant:
     async def websocket_loop(self):
         while True:
             try:
+                # The state stream has a gap. Do not assign a later manual
+                # change to a command from a previous connection.
+                self.recent_door_commands.clear()
+                self.door_movements.clear()
                 await self.refresh_states()
                 await self.replay_current_events()
                 await self.sync_all_names()
@@ -4383,6 +4611,8 @@ class HomeAssistant:
 
     def update_cached_state(self, entity_id, state):
         if state is None:
+            self.recent_door_commands.pop(entity_id, None)
+            self.door_movements.pop(entity_id, None)
             self.states.pop(entity_id, None)
             self.resolve_entities()
         else:
@@ -4450,20 +4680,23 @@ class HomeAssistant:
                 authorized = bool(
                     person and person.get("status") == "active"
                 )
-                self.registry.add_event(
-                    "access_granted" if authorized else "access_denied",
-                    slot, confidence, detail,
+                self.registry.add_reader_event(
+                    reader, "access_granted" if authorized else "access_denied",
+                    "fingerprint", detail, slot, confidence,
                 )
                 await self.emit_credential_event(
                     reader_id, person, "fingerprint", slot, event["action"],
                     event["sequence"], authorized=authorized,
                 )
             else:
-                self.registry.add_event(
-                    "access_denied", slot, confidence, detail
+                self.registry.add_reader_event(
+                    reader, "access_denied", "fingerprint", detail, slot, confidence
                 )
         elif kind in {"unmatched", "invalid", "misplaced"}:
-            self.registry.add_event(f"scan_{kind}", slot, confidence)
+            self.registry.add_reader_event(
+                self.registry.reader(reader_id), f"scan_{kind}", "fingerprint",
+                slot=slot, confidence=confidence,
+            )
 
     async def process_management_event(self, raw, reader_id="display1"):
         setting_key = f"last_management_event:{reader_id}"
@@ -4606,7 +4839,9 @@ class FingerprintAdmin:
             else:
                 self.recent_mobile_tag_scans[scan_key] = now
                 try:
-                    await self.ha.execute_door_action(door, payload["action"])
+                    await self.ha.execute_door_action(
+                        door, payload["action"], credential_type="mobile_nfc"
+                    )
                     payload["action_executed"] = True
                 except Exception as error:
                     payload["action_error"] = str(error)[:240]
@@ -4623,7 +4858,7 @@ class FingerprintAdmin:
             detail=f"{mapping['name']} · {person['name'] if person else 'Unknown user'} · {reason}",
             door_id=mapping["door_id"],
             entity_id=door.get("entity_id") if door else None,
-            source="home_assistant_mobile_app",
+            source="home_assistant_mobile_app", credential_type="mobile_nfc",
         )
         await self.ha.fire_event("access_manager_credential", payload)
         if payload["action_executed"] and payload["action"] in DISPLAY_OPENING_ACTIONS:
@@ -4755,49 +4990,37 @@ class FingerprintAdmin:
             return
         new_value = str((state or {}).get("state", "")).strip().lower()
         old_value = str((old_state or {}).get("state", "")).strip().lower()
-        source = self.ha.door_change_source(entity_id, new_value)
-        if not old_value or old_value in {"unknown", "unavailable"}:
-            return
-        for door in doors:
-            event_type = None
-            if (
-                entity_id == door.get("entity_id")
-                and str(entity_id).startswith("lock.")
-                and new_value in {"open", "unlocked"}
-                and old_value not in {"open", "unlocked"}
-            ):
-                event_type = "door_lock_opened"
-            elif (
-                entity_id == door.get("entity_id")
-                and str(entity_id).startswith("lock.")
-                and new_value == "locked"
-                and old_value != "locked"
-            ):
-                event_type = "door_lock_closed"
-            elif (
-                entity_id == door.get("door_sensor_entity")
-                and old_value == "off"
-                and new_value == "on"
-            ):
-                event_type = "door_physically_opened"
-            elif (
-                entity_id == door.get("door_sensor_entity")
-                and old_value == "on"
-                and new_value == "off"
-            ):
-                event_type = "door_physically_closed"
+        if str(entity_id).startswith("lock."):
+            change = self.ha.lock_activity(entity_id, old_value, new_value)
+            if not change:
+                return
+            event_type, command = change
+        else:
+            # A contact reports physical movement independently of a motor
+            # command, even when both arrive within the correlation window.
+            command = None
+            event_type = {
+                ("off", "on"): "door_physically_opened",
+                ("on", "off"): "door_physically_closed",
+            }.get((old_value, new_value))
             if not event_type:
+                return
+
+        field = "entity_id" if entity_id.startswith("lock.") else "door_sensor_entity"
+        for door in doors:
+            if door.get(field) != entity_id:
                 continue
+            linked = command and command["door_id"] == door["id"]
+            source = "access_manager" if linked else "external"
             self.registry.add_event(
                 event_type,
-                detail=(
-                    f"{door['name']} · {source} · {old_value} → {new_value}"
-                ),
+                detail=f"{door['name']} · {source} · {old_value} → {new_value}",
                 door_id=door["id"],
                 entity_id=entity_id,
                 source=source,
                 previous_state=old_value,
                 new_state=new_value,
+                credential_type=command["credential_type"] if linked else None,
             )
 
     def record_learned_keypad_action(self, reader, raw_action, learning):
@@ -4973,8 +5196,8 @@ class FingerprintAdmin:
             reader["id"], code, keypad_action
         )
         if not credential:
-            self.registry.add_event(
-                "keypad_denied", detail=f"{reader['name']} · {action_name}"
+            self.registry.add_reader_event(
+                reader, "keypad_denied", "keypad", detail=f"{reader['name']} · {action_name}"
             )
             await self.ha.emit_credential_event(
                 reader["id"], None, "keypad", "unknown", action_name,
@@ -4986,8 +5209,8 @@ class FingerprintAdmin:
         if not shared and not person:
             return
         if person and person.get("status") != "active":
-            self.registry.add_event(
-                "keypad_denied",
+            self.registry.add_reader_event(
+                reader, "keypad_denied", "keypad",
                 detail=f"{reader['name']} · {action_name}",
             )
             await self.ha.emit_credential_event(
@@ -5000,12 +5223,13 @@ class FingerprintAdmin:
         # action button does now.
         credential_action = action_name
         owner_label = credential["label"] if shared else person["name"]
-        self.registry.add_event(
-            "access_granted",
+        credential_type = "shared_keypad" if shared else "keypad"
+        self.registry.add_reader_event(
+            reader, "access_granted", credential_type,
             detail=f"{owner_label} · {reader['name']} · {credential_action}",
         )
         await self.ha.emit_credential_event(
-            reader["id"], person, "shared_keypad" if shared else "keypad",
+            reader["id"], person, credential_type,
             credential["id"], credential_action, transaction, authorized=True,
             credential_label=owner_label if shared else None,
         )
@@ -5117,7 +5341,10 @@ class FingerprintAdmin:
                 text="Home Assistant authorization is unavailable; try again later"
             ) from None
         if not is_admin:
-            raise web.HTTPForbidden(text="Home Assistant administrator access is required")
+            raise web.HTTPForbidden(
+                text="Home Assistant administrator access is required",
+                headers={"X-Access-Manager-Session": "denied", "Cache-Control": "no-store"},
+            )
         for field in ("person_id", "slot", "credential_id"):
             if field in request.match_info:
                 value = request.match_info[field]
@@ -5216,7 +5443,7 @@ class FingerprintAdmin:
         response.headers["Pragma"] = "no-cache"
         return response
 
-    async def state(self, _request):
+    async def state(self, request):
         await self.ha.ensure_people_storage_fresh()
         self.ha.schedule_tags_refresh()
         reader = {}
@@ -5406,9 +5633,11 @@ class FingerprintAdmin:
                 "last_keypad_actions": self.last_keypad_actions,
                 "access_event_type": "access_manager_credential",
                 "finger_labels": FINGER_LABELS,
-                "events": self.registry.events(),
+                **({"activity": self.registry.activity_summary()}
+                   if request is not None and request.query.get("events") == "summary"
+                   else {"events": self.registry.events()}),
                 "log_retention_days": self.registry.log_retention_days(),
-                "log_retention_options": [1, 7, 14, 30, 90, 180, 365],
+                "log_retention_options": LOG_RETENTION_DAYS,
                 "management_message": self.ha.management_message,
             }
         )
@@ -6371,6 +6600,7 @@ class FingerprintAdmin:
                 f"{target['name']}"
             )
         version_history_enabled = None
+        config_sha256 = None
         if target and not collision:
             preferences = await client.command("config/get_preferences")
             if isinstance(preferences, dict):
@@ -6387,9 +6617,14 @@ class FingerprintAdmin:
                     "Enable Device Builder version history before overwriting "
                     "an existing configuration"
                 )
+            else:
+                # Bind confirmation to the file as it was at preview time.
+                content = await self.read_builder_yaml(client, configuration)
+                config_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         return {
             "yaml": yaml,
             "configuration": configuration,
+            "config_sha256": config_sha256,
             "exists": bool(target),
             "existing_device": target,
             "collision": collision,
@@ -6493,16 +6728,42 @@ class FingerprintAdmin:
 
     @staticmethod
     def remote_job_id(result):
-        if isinstance(result, (str, int)):
-            return str(result)
         if isinstance(result, dict):
-            for key in ("job_id", "id"):
-                if result.get(key) is not None:
-                    return str(result[key])
-        raise DeviceBuilderError("Device Builder did not return a firmware job ID")
+            result = result.get("job_id") if result.get("job_id") is not None else result.get("id")
+        if type(result) in (str, int) and re.fullmatch(r"\S{1,1024}", str(result)):
+            return str(result)
+        raise DeviceBuilderError("Device Builder did not return a firmware job ID", "invalid_job")
+
+    @staticmethod
+    def builder_success(result):
+        if not isinstance(result, Mapping):
+            return False
+        code = result.get("exit_code", 0)
+        return (
+            result.get("success") is True
+            and type(code) is int and code == 0
+            and str(result.get("status", "")).lower() not in {"failed", "error", "cancelled"}
+        )
+
+    @classmethod
+    def check_firmware_result(cls, result):
+        if isinstance(result, Mapping) and result.get("queued_update_armed") is True:
+            return "deferred"
+        if cls.builder_success(result):
+            return "completed"
+        if isinstance(result, Mapping) and (
+            result.get("success") is False
+            or str(result.get("status", "")).lower() in {"failed", "error", "cancelled"}
+        ):
+            raise DeviceBuilderError("Device Builder firmware job failed", "job_failed")
+        raise DeviceBuilderError(
+            "Could not confirm the job result. Check Device Builder before retrying.", "invalid_job"
+        )
 
     async def follow_device_builder_operation(self, operation_id):
         operation = self.registry.firmware_operation(operation_id)
+        if operation and operation["status"] in FIRMWARE_TERMINAL_STATUSES:
+            return
         if not operation or not operation.get("remote_job_id"):
             if operation:
                 self.registry.update_firmware_operation(
@@ -6513,13 +6774,15 @@ class FingerprintAdmin:
             return
         logs = list(operation.get("logs") or [])
         rollback = getattr(self, "firmware_original_configs", {}).get(operation_id)
-        upload_started = bool(operation.get("remote_tail_job_id"))
+        upload_started = bool(operation.get("remote_tail_job_id")) or operation["status"] in {
+            "uploading", "installing", "completed_waiting_for_device",
+        }
         if operation.get("install") and str(operation.get("remote_job_id", "")).startswith("dashboard:run:"):
             # A lost legacy socket cannot prove whether the upload took place.
             upload_started = True
 
         async def record_event(event_name, data):
-            nonlocal logs
+            nonlocal logs, upload_started
             name = str(event_name or "").lower()
             if isinstance(data, dict):
                 line = data.get("line") or data.get("message") or data.get("text")
@@ -6538,9 +6801,13 @@ class FingerprintAdmin:
                 ]
                 logs = (logs + new_lines)[-80:]
                 changes["logs"] = logs
-            if isinstance(progress, (int, float)):
-                changes["progress"] = max(0, min(100, int(progress)))
+            if type(progress) in (int, float) and 0 <= progress <= 100:
+                changes["progress"] = int(progress)
             if remote_status in {"compiling", "installing", "uploading", "running"}:
+                if remote_status in {"uploading", "installing"}:
+                    upload_started = True
+                if upload_started and remote_status in {"compiling", "running"}:
+                    remote_status = "installing"
                 changes.update(status=remote_status, step=remote_status)
             if changes:
                 self.registry.update_firmware_operation(operation_id, **changes)
@@ -6552,7 +6819,7 @@ class FingerprintAdmin:
                 operation.get("remote_tail_job_id")
                 or operation["remote_job_id"]
             )
-            current_step = "installing" if following_tail else "compiling"
+            current_step = "installing" if upload_started else "compiling"
             self.registry.update_firmware_operation(
                 operation_id, status=current_step, step=current_step, error=None
             )
@@ -6562,84 +6829,51 @@ class FingerprintAdmin:
                 on_event=record_event,
                 streaming=True,
             )
-            if isinstance(result, dict) and (
-                not result.get("queued_update_armed")
-                and (
-                    result.get("success") is False
-                    or str(result.get("status", "")).lower() in {
-                        "failed", "error", "cancelled"
-                    }
-                )
-            ):
-                raise DeviceBuilderError(
-                    result.get("error") or result.get("message")
-                    or "Device Builder firmware job failed",
-                    "job_failed",
-                )
-            queued_update_armed = bool(
-                isinstance(result, dict)
-                and result.get("queued_update_armed") is True
-            )
-            direct_install_completed = bool(
-                isinstance(result, dict)
-                and result.get("install_completed") is True
-            )
-            if operation["install"] and not following_tail and direct_install_completed:
-                upload_started = True
-            elif operation["install"] and not following_tail and queued_update_armed:
-                logs = (logs + [
-                    "Device Builder armed the OTA update for the next device wake-up"
-                ])[-80:]
-                self.registry.update_firmware_operation(
-                    operation_id, logs=logs
-                )
-            elif operation["install"] and not following_tail:
+            outcome = self.check_firmware_result(result)
+            if (operation["install"] and not following_tail and outcome != "deferred"
+                    and result.get("install_completed") is not True):
                 jobs = await client.command(
                     "firmware/get_jobs",
                     {"configuration": operation["configuration"]},
                 )
-                tail = next(
-                    (
-                        item for item in (jobs if isinstance(jobs, list) else [])
-                        if isinstance(item, dict)
-                        and str(item.get("depends_on") or "")
-                        == operation["remote_job_id"]
-                    ),
-                    None,
-                )
-                if tail:
-                    tail_job_id = self.remote_job_id(tail)
-                    upload_started = True
-                    self.registry.update_firmware_operation(
-                        operation_id, remote_tail_job_id=tail_job_id,
-                        status="installing", step="installing",
-                    )
-                    tail_result = await client.command(
-                        "firmware/follow_job",
-                        {"job_id": tail_job_id},
-                        on_event=record_event,
-                        streaming=True,
-                    )
-                    if isinstance(tail_result, dict) and (
-                        not tail_result.get("queued_update_armed")
-                        and (
-                            tail_result.get("success") is False
-                            or str(tail_result.get("status", "")).lower() in {
-                                "failed", "error", "cancelled"
-                            }
-                        )
-                    ):
-                        raise DeviceBuilderError(
-                            tail_result.get("error") or tail_result.get("message")
-                            or "Device Builder OTA upload failed",
-                            "job_failed",
-                        )
-                else:
+                tails = [
+                    item for item in (jobs if isinstance(jobs, list) else [])
+                    if isinstance(item, dict)
+                    and str(item.get("depends_on")) == operation["remote_job_id"]
+                    and item.get("configuration", operation["configuration"]) == operation["configuration"]
+                    and str(item.get("job_type", "upload")).lower() == "upload"
+                ]
+                tail_job_id = self.remote_job_id(tails[0]) if len(tails) == 1 else None
+                if not tail_job_id or tail_job_id == current_job_id:
                     raise DeviceBuilderError(
-                        "Device Builder did not expose the dependent OTA upload job"
+                        "Could not identify a unique OTA job. Check Device Builder before retrying.",
+                        "invalid_job",
                     )
+                upload_started = True
+                self.registry.update_firmware_operation(
+                    operation_id, remote_tail_job_id=tail_job_id,
+                    status="installing", step="installing",
+                )
+                tail_result = await client.command(
+                    "firmware/follow_job",
+                    {"job_id": tail_job_id},
+                    on_event=record_event,
+                    streaming=True,
+                )
+                outcome = self.check_firmware_result(tail_result)
             target_version = operation.get("target_version")
-            if target_version and operation.get("reader_id"):
+            if outcome == "deferred":
+                # The reader may still be running its old image. Do not equate
+                # an armed upload with a verified installation or replay it.
+                self.registry.update_firmware_operation(
+                    operation_id, status="queued_update_armed", step="queued_update_armed",
+                    finished_at=now_iso(),
+                )
+                if operation.get("reader_id"):
+                    self.audit_firmware_event(
+                        "firmware_queued_update_armed", operation["reader_id"], operation["configuration"]
+                    )
+            elif target_version and operation.get("reader_id"):
                 self.registry.update_firmware_operation(
                     operation_id, status="completed_waiting_for_device",
                     step="completed_waiting_for_device", progress=100,
@@ -6670,33 +6904,37 @@ class FingerprintAdmin:
             LOGGER.warning("Device Builder job %s failed: %s", operation_id, error.code)
             if error.code == "unavailable":
                 self.registry.update_firmware_operation(
-                    operation_id, status="queued", step="queued",
+                    operation_id, status="installing" if upload_started else "queued", step="queued",
                     error=f"Waiting for Device Builder: {str(error)[:420]}",
                 )
                 await asyncio.sleep(15)
                 if self.registry.firmware_operation(operation_id):
                     self.start_firmware_follow(operation_id)
                 return
-            if rollback and rollback.get("changed") and not upload_started:
+            recovery_note = ""
+            if rollback and not upload_started and error.code == "job_failed":
                 try:
                     client = self.device_builder_client()
-                    await self.restore_firmware_yaml(
-                        client, rollback["configuration"], rollback["content"], rollback["reader_id"]
-                    )
+                    restored = await self.restore_firmware_yaml(client, **rollback)
                 except DeviceBuilderError as rollback_error:
+                    restored = False
                     LOGGER.warning(
                         "Could not restore canonical YAML after failed job %s: %s",
                         operation_id, rollback_error.code,
                     )
+                if not restored:
+                    recovery_note = "Check the YAML in Device Builder before retrying. "
             status = "upload_failed" if upload_started else "compile_failed"
+            if error.code != "job_failed":
+                status = "failed"
             if operation.get("reader_id"):
                 self.audit_firmware_event(
-                    "firmware_upload_failed" if upload_started else "firmware_compile_failed",
+                    "firmware_" + status,
                     operation["reader_id"], operation["configuration"],
                 )
             self.registry.update_firmware_operation(
                 operation_id, status=status, step=status,
-                error=str(error)[:500], finished_at=now_iso(),
+                error=(recovery_note + str(error))[:500], finished_at=now_iso(),
             )
             getattr(self, "firmware_original_configs", {}).pop(operation_id, None)
 
@@ -6762,8 +7000,11 @@ class FingerprintAdmin:
             return self.device_builder_response(error)
         if preview["collision"]:
             raise web.HTTPConflict(text=preview["collision"])
-        if preview["exists"] and not payload.get("confirm_overwrite"):
-            raise web.HTTPConflict(text="Confirm the exact configuration overwrite first")
+        if preview["exists"]:
+            if payload.get("confirm_overwrite") is not True:
+                raise web.HTTPConflict(text="Confirm the exact configuration overwrite first")
+            if not preview.get("config_sha256") or preview["config_sha256"] != payload.get("expected_config_sha256"):
+                raise web.HTTPConflict(text="The YAML changed. Preview the existing configuration again.")
         lock = self.firmware_update_lock(preview["configuration"])
         if lock.locked():
             raise web.HTTPConflict(text="A firmware operation is already being submitted for this configuration")
@@ -6782,14 +7023,8 @@ class FingerprintAdmin:
         client = self.device_builder_client()
         try:
             if preview["exists"]:
-                await client.command(
-                    "devices/update_config",
-                    {
-                        "configuration": configuration,
-                        "content": preview["yaml"],
-                        "allow_wipe": False,
-                    },
-                )
+                current = await self.require_builder_yaml(client, configuration, preview["config_sha256"])
+                await self.replace_builder_yaml(client, configuration, current, preview["yaml"])
             else:
                 if configuration != f"{device_name}.yaml":
                     raise web.HTTPConflict(
@@ -6875,11 +7110,37 @@ class FingerprintAdmin:
         secret_keys = saved_profile.get("secret_keys") or config.get("firmware_secret_keys") or self.registry.esphome_secret_keys()
         return reader, str(profile), configuration, installed, esphome_secret_keys(secret_keys)
 
+    async def read_builder_yaml(self, client, configuration):
+        raw = await client.command("devices/get_config", {"configuration": configuration})
+        return self.device_builder_config_content(raw)
+
+    async def require_builder_yaml(self, client, configuration, expected_hash):
+        content = await self.read_builder_yaml(client, configuration)
+        if hashlib.sha256(content.encode("utf-8")).hexdigest() != expected_hash:
+            raise web.HTTPConflict(text="The Device Builder YAML changed. Check it before retrying.")
+        return content
+
+    async def replace_builder_yaml(self, client, configuration, expected, replacement):
+        # Native Device Builder compares under its file lock. Legacy Dashboard
+        # has no conditional edit API, so retain the checks on both sides.
+        try:
+            await client.command("devices/update_config", {
+                "configuration": configuration, "content": replacement,
+                "expected": expected, "allow_wipe": False,
+            })
+        except DeviceBuilderError as error:
+            # A precondition error can include an excerpt of the private YAML.
+            if error.code == "precondition_failed":
+                raise web.HTTPConflict(text="The Device Builder YAML changed. Check it before retrying.") from None
+            raise
+        await self.require_builder_yaml(
+            client, configuration, hashlib.sha256(replacement.encode("utf-8")).hexdigest()
+        )
+
     async def canonical_reader_firmware_preflight(self, reader_id):
         reader, profile, configuration, installed, secret_keys = self.reader_firmware_update_details(reader_id)
         client = self.device_builder_client()
-        raw = await client.command("devices/get_config", {"configuration": configuration})
-        content = self.device_builder_config_content(raw)
+        content = await self.read_builder_yaml(client, configuration)
         config_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         package = patch_managed_firmware_ref(content, READER_FIRMWARE_REF, profile)
         ref_state = managed_ref_state(package["current_ref"])
@@ -6970,15 +7231,20 @@ class FingerprintAdmin:
         self.audit_firmware_event("firmware_update_prepared", reader_id, preflight["configuration"])
         return web.json_response(self.public_firmware_prepare(preflight))
 
-    async def restore_firmware_yaml(self, client, configuration, original, reader_id):
+    async def restore_firmware_yaml(self, client, configuration, original, reader_id, patched_hash):
+        # A compilation can take minutes. Never replace an intervening manual edit.
         try:
-            await client.command(
-                "devices/update_config",
-                {"configuration": configuration, "content": original, "allow_wipe": False},
-            )
+            current = await self.read_builder_yaml(client, configuration)
+            if current == original:
+                self.audit_firmware_event("firmware_rollback_completed", reader_id, configuration)
+                return True
+            if hashlib.sha256(current.encode("utf-8")).hexdigest() != patched_hash:
+                self.audit_firmware_event("firmware_rollback_skipped", reader_id, configuration)
+                return False
+            await self.replace_builder_yaml(client, configuration, current, original)
             self.audit_firmware_event("firmware_rollback_completed", reader_id, configuration)
             return True
-        except DeviceBuilderError:
+        except (DeviceBuilderError, web.HTTPConflict):
             self.audit_firmware_event("firmware_rollback_failed", reader_id, configuration)
             return False
 
@@ -6997,6 +7263,8 @@ class FingerprintAdmin:
             return self.device_builder_response(error)
         if initial["config_sha256"] != expected_hash:
             raise web.HTTPConflict(text="The canonical Device Builder YAML changed; prepare the update again")
+        if payload.get("expected_configuration") != initial["configuration"]:
+            raise web.HTTPConflict(text="Check the linked configuration and prepare the update again")
         if initial["update_state"] in {"custom_ref", "newer_than_supported"}:
             raise web.HTTPConflict(text="This reader uses a protected custom or newer firmware ref")
         lock = self.firmware_update_lock(initial["configuration"])
@@ -7010,25 +7278,28 @@ class FingerprintAdmin:
                 raise web.HTTPConflict(text=str(error))
             except DeviceBuilderError as error:
                 return self.device_builder_response(error)
-            if preflight["config_sha256"] != expected_hash:
+            if (preflight["config_sha256"] != expected_hash
+                    or preflight["configuration"] != initial["configuration"]
+                    or preflight["update_state"] in {"custom_ref", "newer_than_supported"}):
                 raise web.HTTPConflict(text="The canonical Device Builder YAML changed; prepare the update again")
             client = self.device_builder_client()
             try:
                 await self.ensure_reader_firmware_secrets(
                     client, preflight["configuration"], preflight["secret_keys"]
                 )
+                current = await self.require_builder_yaml(client, preflight["configuration"], expected_hash)
             except DeviceBuilderError as error:
                 return self.device_builder_response(error)
             changed = preflight["current_ref"] != READER_FIRMWARE_REF
+            target_hash = hashlib.sha256(preflight["patched_content"].encode("utf-8")).hexdigest() if changed else expected_hash
+            rollback = {
+                "configuration": preflight["configuration"], "original": preflight["content"],
+                "reader_id": reader_id, "patched_hash": target_hash,
+            }
             if changed:
                 try:
-                    await client.command(
-                        "devices/update_config",
-                        {
-                            "configuration": preflight["configuration"],
-                            "content": preflight["patched_content"],
-                            "allow_wipe": False,
-                        },
+                    await self.replace_builder_yaml(
+                        client, preflight["configuration"], current, preflight["patched_content"]
                     )
                 except DeviceBuilderError as error:
                     return self.device_builder_response(error)
@@ -7037,34 +7308,39 @@ class FingerprintAdmin:
                 validation = await client.command(
                     "devices/validate", {"configuration": preflight["configuration"]}
                 )
-                if isinstance(validation, Mapping) and validation.get("success") is False:
+                if not self.builder_success(validation):
                     raise DeviceBuilderError("Device Builder rejected the updated YAML", "validation_failed")
             except DeviceBuilderError as error:
-                if changed:
-                    await self.restore_firmware_yaml(client, preflight["configuration"], preflight["content"], reader_id)
+                if changed and not await self.restore_firmware_yaml(client, **rollback):
+                    error = DeviceBuilderError("Validation failed. Check the YAML in Device Builder before retrying.")
                 self.audit_firmware_event("firmware_validation_failed", reader_id, preflight["configuration"])
                 return web.json_response(
                     {"ok": False, "error": str(error), "code": "validation_failed"}, status=422
                 )
             try:
+                await self.require_builder_yaml(client, preflight["configuration"], target_hash)
+            except DeviceBuilderError as error:
+                return self.device_builder_response(error)
+            try:
                 remote_result = await client.command(
                     "firmware/install", {"configuration": preflight["configuration"], "port": "OTA"}
                 )
                 remote_job_id = self.remote_job_id(remote_result)
-            except DeviceBuilderError as error:
-                if changed:
-                    await self.restore_firmware_yaml(client, preflight["configuration"], preflight["content"], reader_id)
-                self.audit_firmware_event("firmware_compile_failed", reader_id, preflight["configuration"])
-                return self.device_builder_response(error)
+            except DeviceBuilderError:
+                # The command may have reached Device Builder even if its reply
+                # never arrived. Do not retry it or change the file underneath it.
+                self.audit_firmware_event("firmware_install_unconfirmed", reader_id, preflight["configuration"])
+                return self.device_builder_response(DeviceBuilderError(
+                    "Installation could not be confirmed. Check Device Builder before retrying.",
+                    "install_unconfirmed",
+                ))
             operation_id = secrets.token_urlsafe(9)
             operation = self.registry.create_firmware_operation(
                 operation_id, preflight["configuration"], True, reader_id, remote_job_id,
                 READER_FIRMWARE_VERSION, "managed_update",
             )
-            self.firmware_original_configs[operation_id] = {
-                "content": preflight["content"], "changed": changed,
-                "reader_id": reader_id, "configuration": preflight["configuration"],
-            }
+            if changed:
+                self.firmware_original_configs[operation_id] = rollback
             self.start_firmware_follow(operation_id)
             return web.json_response(operation)
 
@@ -7660,13 +7936,40 @@ class FingerprintAdmin:
         )
         return web.json_response({"ok": True})
 
+    async def activity(self, request):
+        self.require_admin_request(request)
+        try:
+            query = ActivityQuery(await request.json(), self.registry.activity_cutoff())
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid activity filters") from None
+        export = request.match_info["format"] == "export"
+        result = await asyncio.to_thread(query.run, self.registry.path, export)
+        if export:
+            return web.Response(
+                body=result, content_type="text/csv", charset="utf-8",
+                headers={"Content-Disposition": 'attachment; filename="access-manager-activity.csv"'},
+            )
+        return web.json_response(result)
+
     async def set_log_retention(self, request):
         self.require_admin_request(request)
         payload = await request.json()
-        try:
-            self.registry.set_log_retention_days(int(payload.get("days")))
-        except (TypeError, ValueError) as error:
-            raise web.HTTPBadRequest(text=str(error))
+        if "expected_days" in payload:
+            expected = payload["expected_days"]
+            if type(expected) is not int or expected not in LOG_RETENTION_DAYS:
+                raise web.HTTPBadRequest(text="Invalid previous log retention period")
+            if expected != self.registry.log_retention_days():
+                raise web.HTTPConflict(text="Log retention changed. Refresh and try again.")
+        days = payload.get("days")
+        if type(days) is not int or days not in LOG_RETENTION_DAYS:
+            raise web.HTTPBadRequest(text="Unsupported log retention period")
+        if (days < self.registry.log_retention_days() and payload.get("acknowledge") is not True
+                and self.registry.connection.execute(
+                    "SELECT 1 FROM events WHERE occurred_at < ? LIMIT 1",
+                    (self.registry.activity_cutoff(days),),
+                ).fetchone()):
+            raise web.HTTPConflict(text="Confirm deletion of older activity records")
+        self.registry.set_log_retention_days(days)
         return web.json_response(
             {"ok": True, "days": self.registry.log_retention_days()}
         )
@@ -7680,6 +7983,7 @@ class FingerprintAdmin:
         app.router.add_static("/assets/", ASSETS_PATH, show_index=False)
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/state", self.state)
+        app.router.add_post("/api/activity/{format:search|export}", self.activity)
         app.router.add_post("/api/users/enroll", self.enroll)
         app.router.add_post("/api/users/import", self.import_existing)
         app.router.add_put("/api/users/{slot}", self.rename)

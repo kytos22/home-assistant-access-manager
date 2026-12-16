@@ -238,8 +238,8 @@ The Settings tab contains general app behavior.
 
 Privacy mode is enabled by default. Recoverable keypad values are encrypted at rest in either mode.
 
-- With privacy enabled, values are masked and can be revealed to an administrator for 15 seconds.
-- With privacy disabled, recoverable values remain encrypted in storage but are continuously visible to panel administrators.
+- With privacy enabled, administrators can reveal a masked value for up to 15 seconds. Leaving the people tab, hiding the panel or losing the connection cancels the reveal, including a response still in transit.
+- With privacy disabled, the panel displays recoverable values to administrators while connected. Backgrounding the panel or losing the connection hides them until a successful refresh.
 - Legacy HMAC-only credentials cannot be recovered and remain masked until registered again.
 
 Decrypted values are never written to application or activity logs.
@@ -248,9 +248,19 @@ Decrypted values are never written to application or activity logs.
 
 The activity log records credential attempts, enrollment and deletion progress, door actions, automation changes, mobile NFC decisions, firmware operations, and door state transitions.
 
-Search and event-type filters apply to the recent entries received by the panel (currently up to 200), not the complete retained database. The result counter makes that scope explicit. Retention continues to apply to the backend's full activity history.
+The log distinguishes an access decision, a command accepted by Home Assistant, a lock state change and movement of the physical door contact. For an opening or closing, Access Manager matches the expected state on the same lock and door within 20 seconds of a pending command. The method appears in the log and in the CSV column `credential_type` when known. A concurrent external movement can coincide with that window. Older records keep their original attribution.
 
-Retention is configurable. A hard 10,000-entry safety limit always applies. Door records distinguish lock state from physical contact state and identify whether a correlated change came from Access Manager or an external source.
+A latch can retract while the lock is already unlocked. The return from `open` through `unlocking` to `unlocked` belongs to the same opening. A second latch cycle produces a new record. The contact sensor independently reports whether the door itself moved.
+
+Search covers all retained events, up to 10,000 entries. Combine a name, slot, entity or detail with an event type, door and date range. Text searches ignore accents and case. On a phone, tap **Filters** for the additional fields. Both dates are inclusive in the browser's local time zone.
+
+The log opens on the latest events. Choose 10, 25, 50 or 100 entries per page when there is more than one page at the smallest size. New arrivals do not move entries between pages while you browse. Use **Show latest** to include them. Expiration and retention changes can still remove older records.
+
+**Export CSV** downloads every matching row across all pages after confirmation. The file uses UTF-8, UTC timestamps, stable event identifiers and current door names. A leading apostrophe protects text that could be interpreted as a spreadsheet formula. Treat the download as private. It can contain names, device identifiers, activity details and access times. Changing retention does not remove downloaded files.
+
+The default retention period is 30 days. Choose 1, 7, 14, 30, 90, 180 or 365 days. Shortening it permanently removes older entries when confirmed. Export any required records first. The 10,000-entry limit also applies to long retention periods.
+
+Door records distinguish lock state from physical contact state and identify whether a correlated change came from Access Manager or an external source.
 
 ## Fingerprint-reader firmware
 

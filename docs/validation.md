@@ -1,6 +1,6 @@
 # Pre-release validation
 
-This checklist separates offline regression checks, read-only checks of an existing Home Assistant installation, and tests that require an explicitly approved installation. Do not mark a live test as passed merely because local mocks or the image build succeed.
+Check each layer independently. Run the offline suite before starting a live update. Record installation details and recovery identifiers privately.
 
 ## 1. Offline regression and upgrade rehearsal
 
@@ -9,6 +9,7 @@ Use the project's validation dependencies, then run from the repository root:
 ```sh
 python -B -m unittest discover -s tests -v
 node tests/check_ui.mjs
+node --test tests/test_device_builder_session.cjs
 npm ci --ignore-scripts
 npx playwright install chromium
 npm run test:browser
@@ -79,20 +80,6 @@ After a separate installation approval, first verify the diagnostic slug does no
 
 The diagnostic validates the Ingress/authentication path only. It does not validate the full panel, production data migration, reader isolation on physical devices, or OTA. Local tests alone do not build or run its image under Supervisor; installation and later removal need explicit approval.
 
-### Approved diagnostic installation check (2026-10-15)
-
-After explicit user approval, only `local_access_manager_ingress_diagnostic` was installed and started, with manual boot, no host port bindings, and its own data directory. The candidate authorization source hash was `5fe9ddc9cc7086d424ecd451342c0319d5554ca3945df0caddfc89d33301611e`.
-
-The first startup failed because a direct Python command did not receive the container environment preserved by s6. The package now starts through `/usr/bin/with-contenv`, as required for that environment; a package regression assertion checks this command. No token fallback, copied credential, or authentication bypass was introduced. The diagnostic was rebuilt and started successfully after this isolated correction.
-
-Verified on the running diagnostic: its own token can perform `config/auth/list` with the expected response schema, a direct loopback GET with forged identity/forwarding headers returns 403, and an HTTP POST returns 405. Tokens, identity records, and Ingress session paths were not printed. The existing Access Manager and Home Assistant container IDs/start times remained unchanged, the active Access Manager source/UI hashes remained unchanged, and all previously installed apps retained their reported state/version.
-
-The user subsequently confirmed the actual administrator session displayed the authorized result. For an existing non-administrator account, Settings was unavailable and the direct diagnostic URL returned `{"ok": false, "result": "denied"}`. These session observations are user-reported, not an automated browser check by the agent.
-
-After explicit removal approval, a partial backup containing only the diagnostic was created and verified by metadata, without Home Assistant settings or other apps. The diagnostic was stopped and uninstalled. Its four hash-verified generated source files were moved out of the local app store to a recoverable temporary location; the generator remains in this repository. The diagnostic is absent from both installed apps and store discovery. Other app versions/states, Access Manager source/UI hashes, and the existing Access Manager/Home Assistant container IDs/start times remained unchanged. No backup was restored or deleted.
-
-**Scope:** the isolated diagnostic results alone do not establish full-candidate Ingress success, restore safety, or physical OTA behavior. Subsequent separately approved recovery preparation and the temporary full-candidate trial are recorded below.
-
 ## 4. Private online data recovery bundle
 
 `tools/snapshot_registry.py` is a separate, explicitly invoked maintenance tool. It does not change app code/configuration, import the application, run migrations/startup jobs, send HA requests, or provide a live-restore command. Never run it against real data without backup approval.
@@ -109,85 +96,18 @@ The tool checks SQLite integrity and foreign keys, decrypts existing encrypted p
 
 The bundle contains `data/`, a separate `reopened/` copy, and `manifest.json` with file hashes and sanitized verification results. Directories use mode 0700 and files 0600. **The bundle contains the encryption keys alongside the database and is not an encrypted archive:** treat the whole directory as sensitive. Do not download it into a repository, expose it through a shared directory, or copy it off-host without an agreed secure destination.
 
-### Approved data snapshot check (2026-10-15)
-
-For the active app at version 0.15.3, an initial read from the Supervisor container returned `SQLITE_BUSY` and hit the bounded timeout; that incomplete attempt was explicitly marked invalid. The same read and online backup succeeded from the application's own container. The underlying difference between those contexts was not established, and no lock mode or source database setting was changed.
-
-The verified data bundle was copied entirely within the HA host to a new private, persistent recovery directory and verified again there. Integrity and foreign keys passed; all encrypted keypad credentials decrypted and matched their stored hashes. The private manifest records actual row counts without including personal values in public documentation. No encrypted Device Builder token/key was present, so none was created. The private recovery metadata records the original app version/image and source/UI hashes. All app states/versions and the Access Manager/Home Assistant processes remained unchanged.
-
-This is a manual application-data recovery point, **not** a Supervisor-restorable backup visible in the backup UI. Reopening the copied database is not a live application restore. It remains on the same HA storage, so it does not cover loss of that host/disk; an approved secure off-host destination is still needed for that risk. Before any data replacement, agree to the required app-only interruption, preserve newer data, verify this bundle again, restore only this app's matching database/keys/options, and start only the approved compatible app version. Do not provide an automatic production restore as a test. Restoring a Supervisor archive remains a different operation with separate approval.
-
 ## 5. Approved full update and recovery
 
 After the offline and Ingress gates pass, arrange a separate approval/maintenance window for the actual update:
 
 1. Take a fresh, consistent, recoverable backup of the active app and its complete data/key set before replacing it. Do not treat the existing unverified hot-backup mode as sufficient evidence of consistency. If stopping Access Manager is needed for a cold copy, agree to that brief access-management interruption first; do not stop Core or unrelated apps.
 2. Record the previous app version and the exact recovery archive privately. Recovery should restore Access Manager and its data only where supported, not revert unrelated HA changes. An actual restore needs its own explicit approval.
-3. Deploy the approved app candidate. Do not update reader firmware as part of this test.
+3. Deploy the approved app candidate. Confirm the previous controller has stopped before starting the candidate. Keep reader firmware unchanged.
+   - Supervisor can report `started` while the process is still initializing SQLite. Wait for the app to listen, then read `GET /health` through an authenticated administrator Ingress session within the maintenance window. Check HTTP 200, `status: ok`, the expected `version`, and the individual `home_assistant`, `ha_people_api` and `ha_tags_api` flags. A 200 response alone can still indicate unavailable dependencies. Check the WebSocket connection separately.
+   - After startup, check the migrated schema and compare record counts with the verified source, accounting for the retention cutoff. Keep data and credentials on the host. A read-only check of the panel's activity routes can use `{"snapshot":0}` with the normal panel request marker. Expect zero results from search and just the header from CSV export. Validate populated results separately on the host.
+   - Keep a bounded return procedure on the host. On failure or expiry, confirm the candidate has stopped before starting the original controller with its own data. Verify the original app's health and the final state of both controllers.
 4. Check panel access on desktop/mobile, data counts, existing identity links, credential availability without disclosing values, and separately configured readers. Do not unlock a physical door or alter a real Person just to test the update.
 5. Test rename/relink behavior only with approved synthetic identities and a non-physical test actuator. Search consumers first, and do not reuse real credentials or permission grants.
 6. If authentication or migration fails, stop validation and use the approved recovery plan; never bypass the security check, guess Person IDs, delete the database, or overwrite a migrated live database with older code.
 
 Record local, read-only preflight, live Ingress, full-update, and physical-device results separately. Follow [RELEASING.md](../RELEASING.md) for publication; this checklist grants no permission to push, publish, install, restore, or flash.
-
-## 6. Temporary full-candidate trial (2026-10-16)
-
-After explicit approval, the original 0.15.3 app was stopped and a fresh Supervisor partial backup containing only that app was created. Its database/key/options payload was checked against the stopped original. A separate private cold-data copy was consolidated and verified offline before being used for the candidate. No migrated candidate data was written over the stable app's data, and no backup was restored.
-
-A separately named 0.16.0 candidate was installed with its own slug and copied data. Only the candidate is running. The original remains installed and stopped, with its data and previous boot/watchdog/update settings recorded privately. Both apps are temporarily set to manual boot to prevent two controllers starting together; a Home Assistant reboot will therefore not start Access Manager automatically during the trial. Core and unrelated apps were not restarted or updated.
-
-The migrated candidate passed SQLite integrity/foreign-key checks and credential decryption/hash checks without disclosing values. Its backend/UI matched the submitted candidate and the HA WebSocket connection succeeded. The user reports that the panel looks correct; this is not proof that every panel operation or physical action has been validated.
-
-Device Builder startup discovery failed with `Unauthorized`. A read-only probe using the candidate's own credential confirmed that `config/auth/list` succeeds while `supervisor/api` for `GET /addons` is denied. Home Assistant's [Supervisor WebSocket handler](https://github.com/home-assistant/core/blob/2026.10.0/homeassistant/components/hassio/websocket_api.py) requires an administrator for that endpoint. The app's system-user credential is not the human administrator session. Merely broadening Supervisor roles does not establish a valid Ingress user session.
-
-The first local follow-up converted Supervisor rejections and transport failures into handled Device Builder errors, preserved task cancellation, and updated the displayed connection state. That handling alone did not repair the connection. A proposed browser-administrator delegation was initially stopped by automatic safety review pending explicit approval; its partial implementation was removed. The user subsequently approved implementation and testing **in local code only**, as recorded in section 7. No permission expansion, personal token fallback, live delegation or hot patch has been deployed.
-
-Next gate: separately approve updating/restarting only the candidate, then verify the real connection. Compilation, OTA, enrollment/deletion, door actions, production backup restoration, merging and release publication remain separate decisions. For rollback, stop the candidate first and use the stable app's unchanged data; never overwrite it with the migrated candidate database.
-
-## 7. Locally approved temporary Device Builder connection
-
-The browser uses the existing same-origin Home Assistant frontend `hass.callWS` connection for app discovery, selected-app metadata and Ingress session creation; no personal or Supervisor access token is read or copied. The backend validates the bounded delegated fields and actual ESPHome protocol, without any Supervisor command through its system-user Core proxy. The existing administrator/peer gate is unchanged and runs before the new capability middleware. See the [security model and limitations](../SECURITY.md#temporary-device-builder-delegation).
-
-The capability remains in memory and is scoped to its request and explicitly spawned jobs, never a global transport cache. Startup tasks cannot inherit one. Concurrent users, omitted/duplicate/malformed headers, forged direct-peer requests, unrelated routes, changed roles, cancellation, error cleanup, expired sessions, and completed-job reference cleanup are covered by synthetic tests. Sessions and private upstream error bodies are not returned or logged. No failed write is automatically resent. Starting a stopped ESPHome app requires its explicit browser button.
-
-Run the new JavaScript isolation tests alongside the existing suites:
-
-```sh
-node --test tests/test_device_builder_session.cjs
-python -B -m unittest discover -s tests -v
-node tests/check_ui.mjs
-npm run test:browser
-python -B tests/rehearse_upgrade.py --baseline-ref v0.15.3
-```
-
-Local results: 168 Python tests, 12 JavaScript session tests, 36 offline migration/recovery checks, UI syntax/structure and all seven sections at four browser sizes passed. The browser suite also embeds the panel inside a same-origin simulated HA parent, checks the initial connection and user switch/revocation, and verifies that an expired session does not replay a write or persist credentials. Every HA/ESPHome response in these tests is simulated; no production connection, app restart, compile, OTA or door action was performed.
-
-The app manifest, Supervisor permissions, firmware sources and approved hand image are unchanged. The module is included by the existing `COPY app /app` image rule, and the new tests are wired into CI. A subsequent candidate-only deployment was explicitly approved. Its first revision built and started with verified file hashes, a checked cold partial backup, unchanged stable data, unchanged Core process, and no startup exceptions. It did **not** fix Device Builder: the user's screenshot confirmed authorization denial.
-
-The live investigation identified the missing restriction in Supervisor's installed `api/proxy.py`: **all** app-proxied `supervisor/*` commands are rejected before Core receives them, including `/addons/<slug>/info`. Checking only Core's endpoint allowlist was insufficient. The correction moves metadata lookup to the already-authorized browser too and removes backend Supervisor requests entirely. Tests now cover the complete three-call browser flow and explicitly prohibit backend construction of a Supervisor command. No new permission or authentication bypass is used. A clean startup alone is not connection success; the subsequent live session result is recorded below.
-
-## 8. Approved candidate update and live connection check
-
-Only the temporary candidate was stopped, backed up, rebuilt and started. Each revision retained its previous image and source, plus a cold Supervisor partial backup containing only the candidate. The database/key/options payload matched the stopped app. A separate offline recovery copy passed integrity, foreign keys, credential decryption/hash checks and reopening, without a live restore or downloading real data off-host.
-
-The corrected code passed 171 Python tests, 14 JavaScript session tests, 36 offline migration/recovery checks and the browser suite at four sizes. Its exact backend, panel and session-module hashes were checked in both the source and the rebuilt running image. The original stable app remained stopped; its data hashes were unchanged. Core kept its original container/start time, and all other apps retained their states/versions. The candidate retained manual boot, disabled watchdog/automatic updates, `homeassistant_api: true`, `hassio_api: false` and the default Supervisor role.
-
-After startup, the running candidate's database passed integrity/foreign-key checks, record counts matched the verified recovery copy, and all encrypted credentials decrypted and matched their keyed hashes. The app connected to HA without tracebacks or unhandled background-task failures.
-
-The user then closed/reopened the updated panel, clicked **Reconnect**, and reported **Connected** for ESPHome Device Builder. This is a real user-confirmed session observation, not an automated live-browser capture or a claim that offline mocks prove compatibility. No reader flash, compilation, enrollment/deletion or door action was sent by the agent. The app version is still the temporary `0.16.0` candidate, not a new published release; updated branch submission/remote CI and release publication are still separate approvals.
-
-During this trial, do not start the stable app alongside the candidate. Both remain manually started, so a HA reboot will not automatically restart Access Manager. Recovery archives and image/source copies remain on the HA host and do not cover loss of that host/disk; restoring them requires separate approval. Remaining functional, firmware and physical-access tests must be agreed individually.
-
-## 9. Final local review after the connection check
-
-Review found that the manual YAML-generation action also persisted the selected reader's firmware profile. This made it unsuitable as a read-only preview. The local correction makes generation non-persistent by default and adds a separate **Save reader profile** button. Only an explicit JSON boolean `save_profile: true` enables that save; malformed flags, missing readers and non-fingerprint readers are rejected before a write. The manual workflow still retains administrator-chosen device and secret-key names when explicitly saved, without changing environment defaults or sending a Device Builder request.
-
-Regression tests verify unchanged reader data and SQLite write count during preview, explicit persistence after reopening the database, invalid-save rejection, bilingual labels and mobile controls. The simulated browser also checks that copying/downloading the YAML does not save a profile and that its filename matches the device name. No live panel action was automated: the computer-use runtime is unavailable in this session, and all browser-test communications are intercepted with synthetic responses.
-
-Final local results: **173 Python tests**, **14 JavaScript session tests**, **36 offline migration/recovery checks**, UI syntax/structure, browser checks for seven sections at four sizes, and `git diff --check` passed. These results supersede earlier local counts, not the recorded deployed source hashes. The preview/profile correction has not been deployed; the connection confirmation in section 8 applies to the previous, installed revision. No additional Home Assistant mutation, compilation, OTA, door action or credential change was performed.
-
-Next checkpoint: obtain approval to submit the follow-up code to the existing review and run fresh remote CI. This does not authorize merging, publishing a release, replacing the running candidate or starting the stable controller. Agree separately on any remaining live integration or physical-device tests; do not manufacture a production failure or weaken the overwrite checks to finish a checklist.
-
-## 10. Approved follow-up submission
-
-The user approved submitting the follow-up changes to existing PR #24 and running CI. This approval excludes merging, tags/releases, deployment, firmware writes and any change to Home Assistant. The CI result must correspond to the new PR head, not the original candidate's successful runs. Use the PR's checks and workflow logs as the authoritative remote build evidence. This submission does not replace the installed candidate or close the remaining live integration/recovery gates.

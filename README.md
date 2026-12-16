@@ -8,7 +8,8 @@ It links Home Assistant People to physical credentials, authorizes each attempt,
 
 ## Highlights
 
-- Compact English/Spanish panel with searchable people and recent activity, link-status filters, pagination, keyboard navigation, and mobile credential expansion.
+- English/Spanish panel with searchable people, link-status filters, keyboard navigation and compact mobile controls.
+- [Activity history](docs/index.md#log) with text, door, event and date filters across all retained records, stable pagination and CSV export.
 - Explicit Home Assistant `person.*` relationships and safe missing-person lifecycle handling.
 - Multiple display or reader-only fingerprint terminals with independent physical slot spaces.
 - Runtime English/Spanish display switching without reflashing.

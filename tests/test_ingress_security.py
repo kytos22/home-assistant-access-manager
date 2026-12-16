@@ -87,6 +87,53 @@ class AdminRoleTests(unittest.IsolatedAsyncioTestCase):
             await ha.ingress_user_is_admin("admin-user")
 
 
+class StartupReadinessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_server_waits_for_initial_sync_before_serving_health(self):
+        # A running container can still be migrating SQLite or loading HA state.
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            APP, DATA_DIR=Path(tmp), DB_PATH=Path(tmp) / "startup.db",
+        ):
+            admin = APP.FingerprintAdmin()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def initial_sync():
+                entered.set()
+                await release.wait()
+                admin.ha.connected = True
+                admin.ha.people_api_ready = True
+                admin.ha.tags_api_ready = True
+
+            admin.ha.start = initial_sync
+            admin.ha.websocket_command = AsyncMock(return_value=[ha_user()])
+            admin.ha.websocket_loop = AsyncMock()
+            admin.deletion_loop = AsyncMock()
+            admin.refresh_device_builder_cache = AsyncMock()
+            client = TestClient(TestServer(admin.application()))
+            starting = asyncio.create_task(client.start_server())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                self.assertFalse(starting.done())
+                admin.ha.websocket_loop.assert_not_called()
+                admin.deletion_loop.assert_not_called()
+                release.set()
+                await asyncio.wait_for(starting, 3)
+                with patch.object(APP, "request_from_ingress", return_value=True):
+                    response = await client.get("/health", headers={"X-Remote-User-Id": "admin-user"})
+                self.assertEqual(response.status, 200)
+                self.assertIn("no-store", response.headers["Cache-Control"])
+                self.assertEqual(await response.json(), {
+                    "status": "ok", "version": APP.APP_VERSION, "home_assistant": True,
+                    "ha_people_api": True, "ha_tags_api": True,
+                })
+            finally:
+                release.set()
+                if not starting.done():
+                    starting.cancel()
+                await asyncio.gather(starting, return_exceptions=True)
+                await client.close()
+                admin.registry.connection.close()
+
+
 class IngressHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -118,6 +165,7 @@ class IngressHTTPTests(unittest.IsolatedAsyncioTestCase):
         for method, path in (
             ("GET", "/"), ("GET", "/health"), ("GET", "/api/state"),
             ("GET", "/assets/missing.png"), ("POST", "/api/people"),
+            ("POST", "/api/activity/search"), ("POST", "/api/activity/export"),
             ("PUT", "/api/settings/log-retention"), ("DELETE", "/api/people/1"),
         ):
             with self.subTest(method=method, path=path):
@@ -135,6 +183,41 @@ class IngressHTTPTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.get("/", headers=headers)
                 self.assertEqual(response.status, 403)
         self.admin.ha.websocket_command.assert_not_awaited()
+
+    async def test_health_reports_each_dependency_and_rechecks_authorization(self):
+        headers = {"X-Remote-User-Id": "admin-user"}
+        with patch.object(APP, "request_from_ingress", return_value=True):
+            for connected, people, tags in ((False, False, False), (True, False, True), (True, True, False)):
+                self.admin.ha.connected = connected
+                self.admin.ha.people_api_ready = people
+                self.admin.ha.tags_api_ready = tags
+                response = await self.client.get("/health", headers=headers)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(await response.json(), {
+                    "status": "ok", "version": APP.APP_VERSION, "home_assistant": connected,
+                    "ha_people_api": people, "ha_tags_api": tags,
+                })
+            self.admin.ha.websocket_command.return_value = [ha_user(group_ids=["system-users"])]
+            self.assertEqual((await self.client.get("/health", headers=headers)).status, 403)
+
+    async def test_empty_snapshot_checks_search_and_export_without_disclosing_history(self):
+        self.admin.registry.add_event("access_granted", detail="private fixture")
+        headers = {"X-Remote-User-Id": "admin-user", "X-Fingerprint-Admin": "1"}
+        with patch.object(APP, "request_from_ingress", return_value=True):
+            for suffix in ("search", "export"):
+                path = f"/api/activity/{suffix}"
+                response = await self.client.post(path, headers=headers, json={"snapshot": 0})
+                self.assertEqual(response.status, 200)
+                self.assertIn("no-store", response.headers["Cache-Control"])
+                if suffix == "search":
+                    data = await response.json()
+                    self.assertEqual((data["events"], data["total"], data["snapshot"]), ([], 0, 0))
+                else:
+                    self.assertEqual(response.content_type, "text/csv")
+                    lines = (await response.read()).decode("utf-8-sig").splitlines()
+                    self.assertEqual(len(lines), 1)
+                    self.assertTrue(lines[0].startswith('"id","occurred_at","event_type"'))
+            self.assertEqual(self.admin.registry.events()[0]["detail"], "private fixture")
 
     async def test_admin_can_open_panel_but_writes_require_same_origin_marker(self):
         headers = {"X-Remote-User-Id": "admin-user"}
@@ -159,6 +242,7 @@ class IngressHTTPTests(unittest.IsolatedAsyncioTestCase):
             for method, path in (("GET", "/api/state"), ("PUT", "/api/settings/log-retention")):
                 response = await self.client.request(method, path, headers=headers, json={"days": 7})
                 self.assertEqual(response.status, 403)
+                self.assertEqual(response.headers.get("X-Access-Manager-Session"), "denied")
         self.assertEqual(self.admin.registry.log_retention_days(), 30)
 
     async def test_ha_failure_or_timeout_denies_access_without_leaking_details(self):

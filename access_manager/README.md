@@ -21,7 +21,7 @@ Access Manager is an administrator-only Home Assistant add-on for managing peopl
 - Generates release-pinned ESPHome configurations and reports compatible reader firmware versions.
 - Sends door-scoped opening, keypad-capture, and denied-code feedback to compatible ESPHome reader displays.
 - Exposes `warning`, `info`, and `debug` application log levels in the Home Assistant app configuration; routine HTTP request logging remains disabled.
-- Applies configurable, time-based log retention and a 10,000-row safety cap.
+- Searches up to 10,000 retained activity records, exports filtered results to CSV and asks for confirmation before shortening retention.
 
 Fresh installations start empty. No user, reader, door, entity ID, network address or credential is bundled.
 

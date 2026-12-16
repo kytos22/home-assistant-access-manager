@@ -14,6 +14,12 @@ The Ingress-provided `X-Remote-User-Id` must identify an active, non-system Home
 
 References: [Ingress network requirements](https://developers.home-assistant.io/docs/apps/presentation/#ingress), [Ingress user identity](https://developers.home-assistant.io/docs/apps/security/#authenticating-a-user-when-using-ingress).
 
+## Activity and session privacy
+
+The panel requests an activity summary during polling. Search terms and date filters travel in POST bodies through the authenticated Ingress API. The browser does not persist the results or search terms in local storage. Exported CSV files contain private activity data and remain on the administrator's device until removed. Store them securely.
+
+The panel clears temporary reveals when hidden, when leaving the people tab or when a refresh fails. An administrator denial clears the current view and stops polling until the panel is reopened. A temporary connection failure retains the last overview with keypad values masked.
+
 ## Temporary Device Builder delegation
 
 Local Device Builder access uses the administrator's existing Home Assistant frontend connection to discover ESPHome and request a temporary Ingress session. The panel never reads a Home Assistant access token. It keeps the returned bearer capability only in JavaScript memory, for at most four minutes before renewal, and discards its cache when hidden/unloaded, disconnected, or rejected. The Supervisor controls the actual session lifetime independently.

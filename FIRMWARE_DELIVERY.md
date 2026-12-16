@@ -53,7 +53,13 @@ The update is refused if the YAML does not contain one recognized package, has s
 4. Device Builder compiles the canonical configuration and performs OTA.
 5. Access Manager follows the persistent Device Builder jobs, waits for Home Assistant to see the reader reconnect, and verifies the configured firmware-version sensor against the target version.
 
-The persistent job status distinguishes validation/compile/upload failure, waiting for a device, version unconfirmed, a reconnection timeout, and completed-and-verified. If validation or compilation fails before OTA begins, Access Manager restores the original YAML only when it had changed the managed ref. It never rolls back after OTA has started, since doing so cannot undo a device already flashed.
+The panel sends the prepared configuration filename and SHA-256 with the confirmation. It checks the stored file before replacement, reads the result back, and checks again after validation. For an explicit full-file overwrite, the preview hash also has to match. An outdated preview requires a fresh review.
+
+The [Device Builder API](https://github.com/esphome/device-builder/blob/main/docs/API.md) supports a conditional `devices/update_config` write with the previously read text in `expected`. Access Manager uses that condition for replacements and recovery. The legacy Dashboard HTTP editor only supports separate reads and writes. Avoid parallel edits there because a change between the last check and the write can still race.
+
+After validation failure or a confirmed compile failure before upload, Access Manager restores the original YAML only if the stored file still matches its own patch and verifies the restored bytes. If another edit is detected, the log records the skipped recovery. Review the current file and its history in Device Builder. The original content is kept in memory only for the current operation.
+
+If Device Builder does not acknowledge the installation, check its job list and the reader before trying again. Access Manager leaves the file in place and does not resubmit. An OTA scheduled for the next connection (`queued_update_armed`) is reported separately from a completed and verified installation. Check the reader's reported version after it reconnects.
 
 Operations and bounded diagnostic lines are stored in the Access Manager database and resume tracking after a restart. Audit events identify the reader and configuration only; they do not include YAML content, secrets, tokens, cookies, or authorization headers.
 
